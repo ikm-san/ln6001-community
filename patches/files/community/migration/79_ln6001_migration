@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Keep the legacy backup away from the generic restore in 80_mount_root.
+ln6001_hold_backup() {
+    local src=/sysupgrade.tgz dir=/etc/.ln6001-migration
+    [ -f "$src" ] || src=/tmp/sysupgrade.tar
+    [ -f "$src" ] || return 0
+    (
+        set -u
+        umask 077
+        [ "$(cat /tmp/sysinfo/board_name)" = linksys,ln6001 ] || exit 1
+        [ ! -f /sysupgrade.tgz ] || [ ! -f /tmp/sysupgrade.tar ] || exit 1
+        mkdir -p "$dir" || exit 1
+        if [ "$src" = /tmp/sysupgrade.tar ]; then
+            gzip -c "$src" >"$dir/incoming" || exit 1
+        else
+            cp "$src" "$dir/incoming" || exit 1
+        fi
+        gzip -t "$dir/incoming" || exit 1
+        mv "$dir/incoming" "$dir/settings.tgz" || exit 1
+        # Keep access locked until the saved root credential is installed.
+        sed -i "s/^root:[^:]*:/root:!:/" /etc/shadow || exit 1
+        chmod 600 /etc/shadow || exit 1
+        sync || exit 1
+        rm "$src" || exit 1
+        sync || exit 1
+    ) || {
+        echo "LN6001 could not isolate settings. Stopping before restore." >/dev/console
+        exit 1
+    }
+}
+boot_hook_add preinit_mount_root ln6001_hold_backup

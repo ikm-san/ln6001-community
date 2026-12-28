@@ -1,0 +1,51 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+cd "$(dirname "$0")/.."
+check_set() (
+    folder="$1"
+    pins="$PWD/$2"
+    shift 2
+    test -f "$pins" && test ! -L "$pins" && test "$(awk 'END { print NR }' "$pins")" -eq "$#" || {
+        echo "Expected exactly $# pinned checksums in $pins" >&2
+        exit 1
+    }
+    test -d "$folder" && test ! -L "$folder" || {
+        echo "Expected local package directory $folder" >&2
+        exit 1
+    }
+    cd "$folder"
+    for extra in .[!.]* ..?*; do
+        if [ -e "$extra" ] || [ -L "$extra" ]; then
+            echo "Unexpected hidden input in $folder" >&2
+            exit 1
+        fi
+    done
+    expected=$#
+    for pkg do
+        set -- "$pkg"-[0-9]*.apk
+        test "$#" -eq 1 && test -f "$1" && test ! -L "$1" || {
+            echo "Expected one package for $pkg" >&2
+            exit 1
+        }
+        printf '%s\n' "$1" | grep -Eq '^[a-z0-9][a-z0-9._+~-]*\.apk$' || exit 1
+        grep -Fqx "$(sha256sum "$1")" "$pins" || {
+            echo "Missing or mismatched local package for $pkg" >&2
+            exit 1
+        }
+    done
+    set -- *
+    test "$#" -eq "$expected" || {
+        echo "Unexpected number of local packages in $folder" >&2
+        exit 1
+    }
+)
+case "$#:${1-}" in
+    0:|1:--development) ;;
+    *) echo "Usage: $0 [--development]" >&2; exit 2 ;;
+esac
+test ! -L .local || exit 1
+check_set .local/apks community/apks.sha256 auto-ipoe ln6001-stock-board-data
+if [ "$#" -eq 0 ]; then
+    check_set .local/suricata community/suricata.sha256 suricata suricata-ips luci-app-suricata luci-i18n-suricata-ja
+fi

@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Prepare the image tree only. Never write to a running router.
+set -eu
+root="$(realpath "$1")"
+tree="$(realpath "$(dirname "$0")/..")"
+case "$root" in
+    "$tree"/build_dir/target-*/root-qualcommbe) ;;
+    *) echo 'Unexpected LN6001 build root' >&2; exit 1 ;;
+esac
+test -x "$root/usr/sbin/ln6001-internet"
+test -f "$root/lib/preinit/81_ln6001_region"
+. "$tree/package/ln6001-community/files/lib/functions/ln6001-region.sh"
+sets="$root/usr/share/ln6001"
+cmp "$sets/board-sets.sha256" "$tree/package/ln6001-community/files/usr/share/ln6001/board-sets.sha256"
+for sku in AH AU CA EU HK JP SG TW US; do
+    ln_board_ok "$sets/board-data/$sku" "$sku" "$sets/board-sets.sha256"
+done
+first="$root/lib/firmware/ath11k/IPQ9574/hw1.0"
+second="$root/lib/firmware/ath12k/QCN9274/hw2.0"
+test -d "$first" && test -d "$second"
+data=/tmp/ln6001-radio/boards
+ln -sfn "$data/ath11k-board-2.bin" "$first/board-2.bin"
+ln -sfn "$data/ath11k-board.bin" "$first/board.bin"
+ln -sfn "$data/ath12k-board-2.bin" "$second/board-2.bin"

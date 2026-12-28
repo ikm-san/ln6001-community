@@ -1,0 +1,43 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Run from the OpenWrt root. Capture the MAP arguments before netifd updates.
+set -eu
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+sed "s|/tmp/map-|$tmp/map-|g" package/network/ipv6/map/files/map.sh >"$tmp/map.sh"
+INCLUDE_ONLY=1
+. "$tmp/map.sh"
+proto_add_host_dependency() { :; }
+proto_block_restart() { :; }
+proto_notify_error() { echo "$2" >"$tmp/error"; }
+validate_data() { [ "$1" = ip6addr ] && [ "$2" = 2001:db8:1:: ]; }
+mapcalc() { printf '%s\n' "$@" >"$tmp/args"; return 1; }
+json_get_vars() {
+    for var in "$@"; do
+        case "$var" in
+            maptype) maptype=map-e ;;
+            pd) pd=$address ;;
+            pdlen) pdlen=$mask ;;
+            tunlink) tunlink=$wan ;;
+            *) export "$var=" ;;
+        esac
+    done
+}
+check() {
+    address=$1 mask=$2 wan=$3
+    rm -f "$tmp/args" "$tmp/error"
+    proto_map_setup test '' || :
+    case "$4" in
+        explicit) grep -q ',pd=2001:db8:1::,pdlen=64,br=' "$tmp/args" ;;
+        delegated) test -s "$tmp/args" && ! grep -q ',pd' "$tmp/args" ;;
+        invalid) test ! -e "$tmp/args" && grep -qx INVALID_MAP_RULE "$tmp/error" ;;
+    esac || exit 1
+}
+check 2001:db8:1:: 64 wan6 explicit
+check '' '' wan6 delegated
+check '' 64 wan6 invalid
+check 2001:db8:1:: '' wan6 invalid
+check malformed 64 wan6 invalid
+check 2001:db8:1:: 128 wan6 invalid
+check 2001:db8:1:: 64 '' invalid
+echo 'MAP argument checks passed'

@@ -1,0 +1,86 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+cd "$(dirname "$0")/.."
+. ./package/ln6001-community/files/lib/functions/ln6001-region.sh
+while read -r cert sub sku country; do
+    [ "$(ln_region "$cert" "$sub")" = "$sku $country" ] || exit 1
+done <<'END'
+JP - JP JP
+jp HK JP JP
+JP TW JP JP
+IC - CA CA
+CA - CA CA
+us - US US
+FCC - US US
+UK - EU GB
+CE - EU GB
+EU - EU GB
+AU - AU AU
+AH HK HK HK
+AH TW TW TW
+AH - SG SG
+AH SG SG SG
+END
+for region in '' USX Jp ME KR CN SG TW HK; do
+    if ln_region "$region" '' >/dev/null; then exit 1; fi
+done
+[ "$(printf 'value=a\000cert_region=JP\r\n' | ln_identity)" = JP ]
+for invalid in 'foo=JP' 'cert_region=JP=US' 'cert_region=J P' 'cert_region=JP\000cert_region=US'; do
+    if printf '%b\n' "$invalid" | ln_identity; then exit 1; fi
+done
+fixture="$(mktemp -d)"
+trap 'rm -rf "$fixture"' EXIT
+(
+    cd "$fixture"
+    mkdir JP US
+    for region in JP US; do
+        (
+            cd "$region"
+            for file in ath11k-board.bin ath11k-board-2.bin ath12k-board-2.bin; do
+                printf '%s %s\n' "$region" "$file" > "$file"
+                sha256sum "$file" >> SHA256SUMS
+            done
+        )
+        sha256sum "$region/SHA256SUMS" >> index
+    done
+    valid() { ln_board_ok "$fixture/JP" JP "$fixture/index"; }
+    valid
+    ln_board_ok "$fixture/US" US "$fixture/index"
+    if ln_board_ok "$fixture/US" JP "$fixture/index"; then exit 1; fi
+    mv JP saved
+    cp -R US JP
+    # A wrong SKU passes the local file hashes. The independent pin must reject it.
+    (cd JP && sha256sum -c SHA256SUMS >/dev/null)
+    if valid; then exit 1; fi
+    mv JP wrong
+    ln -s saved JP
+    if valid; then exit 1; fi
+    rm JP
+    mv saved JP
+    mv index pins
+    if valid; then exit 1; fi
+    ln -s pins index
+    if valid; then exit 1; fi
+    rm index
+    mv pins index
+    cd JP
+    mv ath11k-board.bin original
+    if valid; then exit 1; fi
+    ln -s original ath11k-board.bin
+    if valid; then exit 1; fi
+    rm ath11k-board.bin
+    mv original ath11k-board.bin
+    mv SHA256SUMS sums
+    ln -s sums SHA256SUMS
+    if valid; then exit 1; fi
+    rm SHA256SUMS
+    mv sums SHA256SUMS
+    valid
+    printf 'changed' >> ath12k-board-2.bin
+    if valid; then exit 1; fi
+    # Updating the file list locally cannot replace the independently pinned set.
+    sha256sum ath11k-board.bin ath11k-board-2.bin ath12k-board-2.bin > SHA256SUMS
+    if valid; then exit 1; fi
+)
+echo 'Factory region, independent SKU pins and board-integrity checks passed'

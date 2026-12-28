@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+ln6001_preinit_region() {
+    . /lib/functions/ln6001-region.sh
+    ln_board_init || echo 'LN6001 board validation failed. Wi-Fi unavailable.' >&2
+    return 0
+}
+boot_hook_add preinit_main ln6001_preinit_region
+boot_hook_add initramfs ln6001_preinit_region
+
+# Decide before config generation and before any generic settings restore.
+ln6001_fresh_boot() {
+    [ "$(cat /tmp/sysinfo/board_name)" = linksys,ln6001 ] || return 0
+    for path in /sysupgrade.tgz /tmp/sysupgrade.tar /etc/.ln6001-migration \
+        /etc/config/network /etc/config/system /etc/config/wireless /etc/board-base.json; do
+        [ ! -e "$path" ] || return 0
+    done
+    grep -q '^root::' /etc/shadow && touch /tmp/ln6001-fresh
+    return 0
+}
+boot_hook_add preinit_mount_root ln6001_fresh_boot

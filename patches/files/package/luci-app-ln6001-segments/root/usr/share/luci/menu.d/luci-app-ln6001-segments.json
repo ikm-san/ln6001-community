@@ -1,0 +1,14 @@
+{
+	"admin/network/ln6001-segments": {
+		"title": "Wi-Fi Segments",
+		"order": 16,
+		"action": {
+			"type": "view",
+			"path": "network/ln6001-segments"
+		},
+		"depends": {
+			"acl": [ "luci-mod-network-config", "luci-base-network-status" ],
+			"uci": { "wireless": { "@wifi-device": true } }
+		}
+	}
+}

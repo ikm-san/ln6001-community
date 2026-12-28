@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Assemble LN6001 Community in a separate OpenWrt build directory."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+LOCAL = ROOT / ".local"
+BUILD = LOCAL / "openwrt"
+# The repository README describes preparation. The build has its own README.
+SKIP = {".git", ".local", ".vscode", "patches", "README.md"}
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def digest(root, skip=()):
+    """Pin file names, executable flags, symlink targets and contents."""
+    total = hashlib.sha256()
+    for folder, dirs, files in os.walk(root):
+        base = Path(folder)
+        if base == root:
+            dirs[:] = [d for d in dirs if d not in skip]
+            files = [f for f in files if f not in skip]
+        dirs.sort()
+        for name in sorted(files + [d for d in dirs if (base / d).is_symlink()]):
+            path = base / name
+            if path.is_symlink():
+                kind, data = b"L", os.fsencode(os.readlink(path))
+            else:
+                require(path.is_file(), f"Unexpected input {path}")
+                kind = b"X" if path.stat().st_mode & 0o111 else b"F"
+                data = path.read_bytes()
+            total.update(kind + os.fsencode(path.relative_to(root)) + b"\0")
+            total.update(hashlib.sha256(data).digest())
+    return total.hexdigest()
+
+
+def copy_file(source, dest, replace=False):
+    require(dest.resolve() == dest and (dest.is_file() if replace else not dest.exists()),
+            f"Unexpected destination {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, dest)
+
+
+def assemble(work):
+    shutil.copytree(ROOT, work, symlinks=True,
+                    ignore=lambda folder, names: SKIP if Path(folder) == ROOT else ())
+    require(digest(work) == (HERE / "base.sha256").read_text().strip(),
+            "OpenWrt base differs from the pin. Check local changes and generated files.")
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(work.parent))
+    used, targets = set(), set()
+    for line in (HERE / "series").read_text().splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        action, name, *args = line.split()
+        patch = HERE / name
+        require(patch.parent == HERE and patch.is_file() and name not in used,
+                f"Missing or repeated patch {name}")
+        used.add(name)
+        if action == "apply" and not args:
+            paths = [s.split()[2][2:] for s in patch.read_text().splitlines()
+                     if s.startswith("diff --git ")]
+            require(paths and not targets.intersection(paths) and
+                    all(not p.endswith(".patch") for p in paths),
+                    f"Overlapping or nested patch {name}")
+            targets.update(paths)
+            subprocess.run(["git", "apply", "--no-index", "--whitespace=nowarn", patch],
+                           cwd=work, env=env, check=True)
+        elif action in ("copy", "replace") and len(args) == 1:
+            dest = work / args[0]
+            require(dest.resolve().is_relative_to(work) and dest.suffix == ".patch",
+                    f"Invalid patch destination {dest}")
+            copy_file(patch, dest, replace=action == "replace")
+        else:
+            raise SystemExit(f"Invalid series entry {line}")
+    require(used == {p.name for p in HERE.glob("*.patch")}, "Patch list differs from series")
+    files = HERE / "files"
+    for src in files.rglob("*"):
+        require(not src.is_symlink(), f"Unexpected link {src}")
+        if src.is_file():
+            copy_file(src, work / src.relative_to(files))
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--check", action="store_true", help="verify 261228 without installing a build tree")
+    args = cli.parse_args()
+    require(not LOCAL.is_symlink(), "Unexpected .local symlink")
+    LOCAL.mkdir(exist_ok=True)
+    if not args.check:
+        require(not BUILD.exists() and not BUILD.is_symlink(),
+                f"Keeping existing {BUILD}. Reuse it or move it aside before preparing again.")
+    with tempfile.TemporaryDirectory(dir=LOCAL) as stage:
+        work = Path(stage) / "openwrt"
+        assemble(work)
+        if args.check:
+            require(digest(work) == (HERE / "261228.sha256").read_text().strip(),
+                    "Assembled tree differs from 261228")
+            print("Verified 261228 source tree")
+        else:
+            # Keep git apply --numstat in the feed verifier relative to OpenWrt.
+            subprocess.run(["git", "init", "--quiet", "--template="], cwd=work, check=True)
+            work.rename(BUILD)
+            print(f"Prepared {BUILD}")
+
+
+if __name__ == "__main__":
+    main()

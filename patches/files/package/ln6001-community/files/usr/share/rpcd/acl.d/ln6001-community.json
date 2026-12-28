@@ -1,0 +1,9 @@
+{
+    "ln6001-community": {
+        "description": "Read the validated LN6001 radio country",
+        "read": {
+            "ubus": { "file": [ "read" ] },
+            "file": { "/tmp/ln6001-radio/country": [ "read" ] }
+        }
+    }
+}

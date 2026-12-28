@@ -1,0 +1,53 @@
+diff --git a/package/network/ipv6/map/Makefile b/package/network/ipv6/map/Makefile
+index f73b5ee..018e159 100644
+--- a/package/network/ipv6/map/Makefile
++++ b/package/network/ipv6/map/Makefile
+@@ -8,7 +8,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=map
+-PKG_RELEASE:=7
++PKG_RELEASE:=8
+ PKG_LICENSE:=GPL-2.0
+ 
+ include $(INCLUDE_DIR)/package.mk
+diff --git a/package/network/ipv6/map/files/map.sh b/package/network/ipv6/map/files/map.sh
+index 652c306..c49a8bd 100755
+--- a/package/network/ipv6/map/files/map.sh
++++ b/package/network/ipv6/map/files/map.sh
+@@ -26,9 +26,9 @@ proto_map_setup() {
+ 	local link="map-$cfg"
+ 
+ 	local maptype type legacymap mtu ttl tunlink zone encaplimit
+-	local rule ipaddr ip4prefixlen ip6prefix ip6prefixlen peeraddr ealen psidlen psid offset
++	local rule ipaddr ip4prefixlen ip6prefix ip6prefixlen peeraddr ealen psidlen psid offset pd pdlen
+ 	json_get_vars maptype type legacymap mtu ttl tunlink zone encaplimit
+-	json_get_vars rule ipaddr ip4prefixlen ip6prefix ip6prefixlen peeraddr ealen psidlen psid offset
++	json_get_vars rule ipaddr ip4prefixlen ip6prefix ip6prefixlen peeraddr ealen psidlen psid offset pd pdlen
+ 
+ 	[ "$zone" = "-" ] && zone=""
+ 
+@@ -48,6 +48,14 @@ proto_map_setup() {
+ 		[ -n "$psidlen" ] && rule="$rule,psidlen=$psidlen"
+ 		[ -n "$offset" ] && rule="$rule,offset=$offset"
+ 		[ -n "$ealen" ] && rule="$rule,ealen=$ealen"
++		# RA-only MAP-E links can supply a /64 without DHCPv6 delegation.
++		if [ "$maptype" = map-e ] && [ -n "$pd$pdlen" ]; then
++			if [ "$pdlen" != 64 ] || [ -z "$tunlink" ] || ! validate_data ip6addr "$pd" >/dev/null 2>&1; then
++				proto_notify_error "$cfg" INVALID_MAP_RULE
++				return 1
++			fi
++			rule="$rule,pd=$pd,pdlen=$pdlen"
++		fi
+ 		if [ "$maptype" = "map-t" ]; then
+ 			rule="$rule,dmr=$peeraddr"
+ 		else
+@@ -227,6 +235,8 @@ proto_map_init_config() {
+ 	proto_config_add_string "ip6prefix"
+ 	proto_config_add_int "ip6prefixlen"
+ 	proto_config_add_string "peeraddr"
++	proto_config_add_string "pd"
++	proto_config_add_int "pdlen"
+ 	proto_config_add_int "ealen"
+ 	proto_config_add_int "psidlen"
+ 	proto_config_add_int "psid"

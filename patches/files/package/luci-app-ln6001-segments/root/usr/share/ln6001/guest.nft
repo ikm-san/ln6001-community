@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The public portal adds consenting devices to this set for one day.
+table inet simple-captive-portal {
+	set guest_macs {
+		type ether_addr
+		flags timeout
+		timeout 1d
+		size 512
+	}
+
+	chain ln6001_guest {
+		type filter hook forward priority filter - 1; policy accept;
+		iifname != "br-ln_guest" return
+		meta mark set meta mark & 0xdfffffff
+		ip saddr 192.168.72.0/24 ether saddr @guest_macs meta mark set meta mark | 0x20000000 return
+		drop
+	}
+
+	chain guest_only {
+		type filter hook input priority filter - 1; policy accept;
+		ip daddr 192.168.72.1 tcp dport { 8888, 8889 } iifname != "br-ln_guest" drop
+	}
+
+	chain welcome {
+		type nat hook prerouting priority dstnat - 1; policy accept;
+		iifname != "br-ln_guest" return
+		meta nfproto != ipv4 return
+		ether saddr @guest_macs return
+		ip daddr 192.168.72.1 tcp dport 80 redirect to :8889
+		tcp dport 80 redirect to :8888
+	}
+}

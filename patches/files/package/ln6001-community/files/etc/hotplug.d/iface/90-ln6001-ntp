@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+# A late WAN connection can leave ntpd waiting to retry DNS. Let the
+# existing client resolve its configured peers once IPv6 is available.
+[ "$ACTION" = ifup ] && [ "$INTERFACE" = wan6 ] || exit 0
+[ ! -e /var/state/dnsmasqsec ] || exit 0
+/etc/init.d/sysntpd enabled && /etc/init.d/sysntpd running || exit 0
+
+# Limit this to one refresh per boot, including during MAP-E reconfiguration.
+mkdir /var/run/ln6001-ntp-refresh 2>/dev/null || exit 0
+/etc/init.d/sysntpd restart || rmdir /var/run/ln6001-ntp-refresh

@@ -1,0 +1,113 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Exercise the installed programs without using host accounts or router settings.
+set -eu
+cd "$(dirname "$0")/.."
+set -- build_dir/target-*/root-qualcommbe
+test "$#" = 1 && test -f "$1/etc/uci-defaults/96-ln6001-factory" || exit 1
+root="$(realpath "$1")"
+bwrap --unshare-user --uid 0 --gid 0 --unshare-net --unshare-pid \
+    --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
+    --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp --tmpfs /etc \
+    --ro-bind "$root" /target --ro-bind "$root/lib" /arm/lib \
+    --ro-bind "$root/usr/lib" /arm/usr/lib --ro-bind-data 3 /cases \
+    /usr/bin/qemu-aarch64 -L /arm /target/bin/busybox ash /cases 3<<'CASES'
+set -eu
+cp /target/etc/passwd /target/etc/shadow /target/etc/group /etc/
+mkdir -p /tmp/.uci /tmp/sysinfo /tmp/ln6001-radio /etc/config /var/lock
+echo linksys,ln6001 >/tmp/sysinfo/board_name
+echo JP >/tmp/ln6001-radio/country
+awk(){ qemu-aarch64 -L /arm /target/usr/bin/gawk "$@"; }
+passwd(){ qemu-aarch64 -L /arm /target/bin/busybox passwd "$@"; }
+uci(){ qemu-aarch64 -L /arm /target/sbin/uci "$@"; }
+boot_hook_add(){ :; }
+logger(){ :; }
+. /target/lib/preinit/81_ln6001_region
+sed 's|^\. /lib/functions/ln6001-region.sh|ln_devinfo() { echo /tmp/mock; }|' /target/etc/uci-defaults/96-ln6001-factory >/tmp/run
+for file in /tmp/sysupgrade.tar /sysupgrade.tgz /etc/.ln6001-migration /etc/config/system /etc/config/network /etc/config/wireless /etc/board-base.json; do
+ touch "$file"; ln6001_fresh_boot; test ! -f /tmp/ln6001-fresh; rm "$file"
+done
+echo 'Restore and saved settings skipped'
+ln6001_fresh_boot
+test -f /tmp/ln6001-fresh
+i=0
+for b in 6g 2g 5g;do
+ cat >> /etc/config/wireless <<END
+config wifi-device 'radio$i'
+ option band '$b'
+ option country 'JP'
+ option channel 'auto'
+config wifi-iface 'default_radio$i'
+ option device 'radio$i'
+ option mode 'ap'
+ option network 'lan'
+ option disabled '1'
+ option ssid 'OpenWrt'
+ option encryption 'none'
+END
+ i=$((i+1))
+done
+cp /etc/config/wireless /tmp/orig
+printf 'default_ssid=Lab Test\r\0default_passphrase=Wifi_Test!2026\r\0admin1_passphrase=Local_Test!2026\r\0' > /tmp/ok
+for kind in missing duplicate invalid unverified saved delayed valid;do
+ cp /target/etc/shadow /etc/shadow
+ cp /tmp/orig /etc/config/wireless
+ cp /tmp/ok /tmp/mock
+ echo JP > /tmp/ln6001-radio/country
+ case "$kind" in
+ missing) : >/tmp/mock;;
+ duplicate) printf 'admin1_passphrase=duplicate\0' >>/tmp/mock;;
+ invalid) printf 'default_ssid=duplicate\0' >>/tmp/mock;;
+ unverified) : >/tmp/ln6001-radio/country;;
+ delayed) rm /etc/config/wireless; (sleep 1; cp /tmp/orig /etc/config/wireless) &;;
+ saved) sed -i 's/^root::/root:!:/' /etc/shadow;;
+ esac
+ (set +eu; . /tmp/run)
+ case "$kind" in
+ missing|duplicate|saved) grep -q '^root:!:' /etc/shadow;;
+ *) grep -q '^root:\$6\$' /etc/shadow;;
+ esac
+ if [ "$kind" = valid ] || [ "$kind" = delayed ];then
+  test "$(grep -c "option disabled '0'" /etc/config/wireless)" = 3
+  test "$(grep -c "option key 'Wifi_Test!2026'" /etc/config/wireless)" = 3
+  test "$(grep -c "option ssid 'Lab Test'" /etc/config/wireless)" = 3
+  test "$(uci get wireless.default_radio0.encryption)" = sae
+  test "$(uci get wireless.default_radio0.ieee80211w)" = 2
+  test "$(grep -c "option encryption 'sae-mixed'" /etc/config/wireless)" = 2
+  test "$(grep -c "option country 'JP'" /etc/config/wireless)" = 3
+  test "$(stat -c %a /etc/config/wireless)" = 600
+  python3 -Wignore -c 'import crypt; h=open("/etc/shadow").readline().split(":")[1];assert crypt.crypt("Local_Test!2026",h)==h'
+ else
+  cmp /etc/config/wireless /tmp/orig
+ fi
+ echo "PASS $kind"
+done
+
+# Parse the actual feed through OpenWrt's JSON reader and Adblock validator.
+set +u
+jshn(){ qemu-aarch64 -L /arm /target/usr/bin/jshn "$@"; }
+. /target/usr/share/libubox/jshn.sh
+json_load_file /target/etc/adblock/adblock.feeds
+json_select tofu
+json_get_var src_rset rule
+test -n "$src_rset"
+sed -n '/^f_chkdom()/,/^}/p' /target/usr/bin/adblock.sh >/tmp/parser
+. /tmp/parser
+f_log(){ :; }
+adb_awkcmd=awk
+adb_lookupdomain=example.org
+result="$(f_chkdom $src_rset <<'SAMPLE'
+||good.test^
+||conditional.test^$third-party
+||bad.test^$domain=shop.test
+||path.test/ads.js
+||partial.test
+||bad2.test|
+@@||allow.test^
+example.test##.ad
+||*.bad.test^
+SAMPLE
+)"
+test "$result" = good.test
+echo 'PASS TOFU whole-domain extraction'
+CASES

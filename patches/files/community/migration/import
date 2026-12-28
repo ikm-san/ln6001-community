@@ -1,0 +1,41 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+umask 077
+src=/etc/.ln6001-migration/settings.tgz
+d="$(mktemp -d /tmp/ln6001-import.XXXXXX)"
+trap 'rm -rf "$d"' EXIT
+[ "$(tar tzf "$src" | grep -xc etc/shadow)" = 1 ]
+tar xOzf "$src" etc/shadow >"$d/old"
+# Retain only the root password field. Keep the new system accounts.
+awk -F: 'BEGIN { OFS=":" }
+    NR==FNR { if ($1=="root" && NF==9 && $2 ~ /^\$[156]\$[a-zA-Z0-9.$\/=]+$/) { pass=$2; n++ }; next }
+    $1=="root" { if(n!=1) exit 1; $2=pass; m++ }
+    { print }
+    END { if(m!=1) exit 1 }' "$d/old" /etc/shadow >"$d/shadow"
+cp "$d/shadow" /etc/.ln6001-shadow
+chmod 600 /etc/.ln6001-shadow
+mv /etc/.ln6001-shadow /etc/shadow
+sync
+# Wait for all three default APs to be generated before mapping by band.
+i=0
+while ! uci -q get 'wireless.@wifi-iface[2].device' >/dev/null; do
+    [ "$i" -lt 30 ] || exit 1
+    sleep 1
+    /sbin/wifi config
+    i=$((i+1))
+done
+/lib/ln6001-settings community "$src" "$d/keep.tgz"
+tar xzf "$d/keep.tgz" -C "$d"
+for pkg in network dhcp system wireless firewall; do
+    cp "$d/etc/config/$pkg" "/etc/config/.$pkg.ln6001"
+    chmod 600 "/etc/config/.$pkg.ln6001"
+done
+for pkg in network dhcp system wireless firewall; do
+    mv "/etc/config/.$pkg.ln6001" "/etc/config/$pkg"
+done
+sync
+rm "$src"
+rmdir /etc/.ln6001-migration
+sync
+echo 'LN6001 Community settings migrated' >/dev/console

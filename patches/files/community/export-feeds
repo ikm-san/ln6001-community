@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Export only the pinned revisions. Never copy the source Git configuration.
+set -eu
+if [ "$#" != 1 ]; then
+    echo "Usage: $0 NEW_FEEDS_DIRECTORY" >&2
+    exit 2
+fi
+mkdir -- "$1"
+dest=$(cd -- "$1" && pwd -P)
+cd "$(dirname "$0")/.."
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+export GIT_ALLOW_PROTOCOL=file GIT_NO_LAZY_FETCH=1
+python3 -B community/verify-feeds.py
+while read -r _ feed url; do
+    pin=${url##*^}
+    path="$dest/$feed"
+    git init -q --template= "$path"
+    git -C "$path" fetch -q --no-tags --depth=1 --no-write-fetch-head \
+        "file://$PWD/feeds/$feed" "$pin"
+    git -C "$path" -c core.logAllRefUpdates=false checkout -q --detach "$pin"
+    git -C "$path" fsck --full --no-dangling
+    test "$(git -C "$path" rev-list --count HEAD)" = 1
+    test -z "$(git -C "$path" remote)"
+    test ! -e "$path/.git/logs"
+done < feeds.conf

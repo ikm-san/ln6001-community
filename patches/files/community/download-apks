@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Stage pinned LN6001 packages from releases or local files."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+RELEASES = {
+    "apks": ("ikm-san/ln6001-community", "packages-v1",
+             {"auto-ipoe", "ln6001-stock-board-data"}),
+    "suricata": ("ikm-san/openwrt-suricata", "v0.2.3",
+                 {"suricata", "suricata-ips", "luci-app-suricata", "luci-i18n-suricata-ja"}),
+}
+
+
+def read_pins(group, expected):
+    pins = {}
+    names = set()
+    for line in (ROOT / "community" / (group + ".sha256")).read_text().splitlines():
+        m = re.fullmatch(r"([a-f0-9]{64})  (([a-z][a-z0-9-]*)-[0-9][a-z0-9.+~-]*\.apk)", line)
+        if not m or m[3] in names:
+            raise SystemExit(f"Invalid or repeated {group} pin")
+        names.add(m[3])
+        pins[m[2]] = m[1]
+    if names != expected:
+        raise SystemExit(f"Incorrect package set for {group}")
+    return pins
+
+
+def verify(path, digest):
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(f"Expected a regular file for {path.name}")
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise SystemExit(f"Checksum mismatch for {path.name}")
+
+
+def draft_assets(repo, tag):
+    cmd = ["gh", "api", "--hostname", "github.com", f"repos/{repo}/releases?per_page=100"]
+    releases = json.loads(subprocess.check_output(cmd))
+    matches = [r for r in releases if r["tag_name"] == tag and r["draft"]]
+    if len(matches) != 1:
+        raise SystemExit(f"Expected one draft for {repo} {tag}")
+    return {a["name"]: int(a["id"]) for a in matches[0]["assets"] if a["state"] == "uploaded"}
+
+
+def stage(args):
+    inputs = ROOT / ".local"
+    if inputs.is_symlink():
+        raise SystemExit("Refusing a symbolic link for .local")
+    inputs.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=inputs) as tmp:
+        pending = []
+        for group, (repo, tag, expected) in RELEASES.items():
+            if args.development and group == "suricata":
+                continue
+            pins = read_pins(group, expected)
+            dest = inputs / group
+            if dest.is_symlink():
+                raise SystemExit(f"Refusing a symbolic link for {dest}")
+            if dest.exists():
+                if not dest.is_dir() or {f.name for f in dest.iterdir()} != set(pins):
+                    raise SystemExit(f"Review existing files in {dest} before replacing them")
+                for name, digest in pins.items():
+                    verify(dest / name, digest)
+                continue
+            folder = Path(tmp) / group
+            folder.mkdir()
+            assets = draft_assets(repo, tag) if args.draft else {}
+            for name, digest in pins.items():
+                path = folder / name
+                if args.from_dir:
+                    source = args.from_dir / name
+                    verify(source, digest)
+                    shutil.copyfile(source, path)
+                elif args.draft:
+                    if name not in assets:
+                        raise SystemExit(f"Missing draft asset {name}")
+                    with path.open("xb") as stream:
+                        subprocess.run(["gh", "api", "--hostname", "github.com",
+                                        f"repos/{repo}/releases/assets/{assets[name]}",
+                                        "-H", "Accept: application/octet-stream"], stdout=stream, check=True)
+                else:
+                    url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
+                    subprocess.run(["curl", "-q", "--fail", "--silent", "--show-error",
+                                    "--location", "--proto", "=https", "--proto-redir", "=https",
+                                    "--connect-timeout", "15", "--max-time", "180",
+                                    "--output", path, url], check=True)
+                verify(path, digest)
+            pending.append((folder, dest))
+        for folder, dest in pending:
+            folder.rename(dest)
+    subprocess.run([ROOT / "community/check-apks", *(["--development"] if args.development else [])],
+                   check=True)
+    print("Verified Community package inputs")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--from-dir", type=Path, help="stage local files without network access")
+    source.add_argument("--draft", action="store_true", help="use GitHub CLI access to private drafts")
+    parser.add_argument("--development", action="store_true", help="omit Suricata")
+    stage(parser.parse_args())

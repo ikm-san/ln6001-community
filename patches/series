@@ -1,0 +1,23 @@
+# 1xxxx SDK, board and images
+apply 10010-build.patch
+# LN6001 #25449 qualcommbe: add Wi-Fi support for Linksys Velop WRT Pro 7 (LN6001/MBE70)
+apply 10020-ln6001-board-PR25449.patch
+# LN6001 #25449 qualcommbe: add Wi-Fi support for Linksys Velop WRT Pro 7 (LN6001/MBE70)
+# LN6001 #28008 qualcommbe: add factory image support for Linksys LN6001
+apply 10030-ln6001-images-and-upgrade-PR25449-PR28008.patch
+# 2xxxx Drivers and wireless stack
+# LN6001 #25449 qualcommbe: add Wi-Fi support for Linksys Velop WRT Pro 7 (LN6001/MBE70)
+apply 20040-ln6001-wireless-drivers-PR25449.patch
+replace 20327-net-ethernet-qualcomm-Add-phylink-support-for-PPE-MA.patch target/linux/qualcommbe/patches-6.18/0327-net-ethernet-qualcomm-Add-phylink-support-for-PPE-MA.patch
+# LN6001 #25449 qualcommbe: add Wi-Fi support for Linksys Velop WRT Pro 7 (LN6001/MBE70)
+# Upstream 111, general #27875 mac80211: ath12k: fix 6 GHz TX power on vdev restart
+# Earlier work, general #23786 wifi: set per-radio MAC address from DT
+copy 20400-mixed-ath12k-PR25449-PR27875.patch package/kernel/mac80211/patches/ath12k/400-wifi-ath12k-ln6001.patch
+# Upstream 611, general #27943 mac80211: preserve DFS state on regulatory domain reapplication
+copy 20611-general-cfg80211-dfs-PR27943.patch package/kernel/mac80211/patches/subsys/611-wifi-cfg80211-preserve-dfs-and-radar-state.patch
+copy 20957-wifi-ath11k-ln6001-use-regional-regdb.patch package/kernel/mac80211/patches/ath11k/957-wifi-ath11k-ln6001-use-regional-regdb.patch
+# 3xxxx Packages and feeds
+copy 30010-feeds.patch community/feeds.patch
+copy 30020-prplmesh.patch community/prplmesh.patch
+apply 30050-wifi-and-hostapd.patch
+apply 30060-map-e.patch

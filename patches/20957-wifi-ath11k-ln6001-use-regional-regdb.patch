@@ -1,0 +1,61 @@
+Subject: [PATCH] wifi: ath11k: load the LN6001 regional database when present
+
+The LN6001 has one IPQ9574 AHB radio. Some regional stock directories
+supply an additional regulatory database for this radio. Preinit selects
+and verifies a region-specific board-2 file before probing the radio.
+
+Look up only the embedded AHB entry on this board. Do not request a
+generic fallback for regions without an overlay. Pass a present record
+through the normal QMI regulatory upload and abort on a transfer error.
+Leave other boards and existing regdb-capable devices unchanged.
+
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -2070,6 +2070,14 @@
+ 	char boardname[BOARD_NAME_SIZE], default_boardname[BOARD_NAME_SIZE];
+ 	int ret;
+ 
++	/* Preinit selects a single board file for the integrated AHB radio. */
++	if (ab->hw_rev == ATH11K_HW_IPQ9574 &&
++	    of_machine_is_compatible("linksys,ln6001"))
++		return ath11k_core_fetch_board_data_api_n(ab, bd, "bus=ahb",
++							  ATH11K_BD_IE_REGDB,
++							  ATH11K_BD_IE_REGDB_NAME,
++							  ATH11K_BD_IE_REGDB_DATA);
++
+ 	ret = ath11k_core_create_board_name(ab, boardname, BOARD_NAME_SIZE);
+ 	if (ret) {
+ 		ath11k_dbg(ab, ATH11K_DBG_BOOT,
+--- a/drivers/net/wireless/ath/ath11k/qmi.c
++++ b/drivers/net/wireless/ath/ath11k/qmi.c
+@@ -2477,6 +2477,12 @@
+ 
+ 	if (regdb) {
+ 		ret = ath11k_core_fetch_regdb(ab, &bd);
++		/* A verified regional file can omit the optional AHB record. */
++		if (ret == -ENODATA && ab->hw_rev == ATH11K_HW_IPQ9574 &&
++		    of_machine_is_compatible("linksys,ln6001")) {
++			ret = 0;
++			goto out;
++		}
+ 	} else {
+ 		ret = ath11k_core_fetch_bdf(ab, &bd);
+ 		if (ret)
+@@ -3039,8 +3045,16 @@
+ 		return ret;
+ 	}
+ 
+-	if (ab->hw_params.supports_regdb)
++	if (ab->hw_rev == ATH11K_HW_IPQ9574 &&
++	    of_machine_is_compatible("linksys,ln6001")) {
++		ret = ath11k_qmi_load_bdf_qmi(ab, true);
++		if (ret < 0) {
++			ath11k_warn(ab, "failed to load regional regdb: %d\n", ret);
++			return ret;
++		}
++	} else if (ab->hw_params.supports_regdb) {
+ 		ath11k_qmi_load_bdf_qmi(ab, true);
++	}
+ 
+ 	ret = ath11k_qmi_load_bdf_qmi(ab, false);
+ 	if (ret < 0) {

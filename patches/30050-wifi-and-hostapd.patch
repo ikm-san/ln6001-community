@@ -1,0 +1,163 @@
+diff --git a/package/network/config/wifi-scripts/Makefile b/package/network/config/wifi-scripts/Makefile
+index da7cfa6..0ed9070 100644
+--- a/package/network/config/wifi-scripts/Makefile
++++ b/package/network/config/wifi-scripts/Makefile
+@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=wifi-scripts
+ PKG_VERSION:=1.0
+-PKG_RELEASE:=7
++PKG_RELEASE:=9
+ PKG_LICENSE:=GPL-2.0
+ 
+ PKG_MAINTAINER:=Felix Fietkau <nbd@nbd.name>
+diff --git a/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh b/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
+index 3f79ed2..d088ab1 100755
+--- a/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
++++ b/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
+@@ -208,6 +208,32 @@ function setup() {
+ 	delete config.hwmode;
+ 
+ 	validate('device', config);
++	if (trim(fs.readfile('/tmp/sysinfo/board_name') || '') == 'linksys,ln6001' &&
++	    fs.access('/lib/preinit/81_ln6001_region')) {
++		let iso = trim(fs.readfile('/tmp/ln6001-radio/country') || '');
++		let invalid = index(['AU','CA','GB','HK','JP','SG','TW','US'], iso) < 0;
++		let configs = [config];
++		for (let _, vif in data.interfaces)
++			push(configs, vif.config);
++		for (let c in configs) {
++			for (let key in ['country', 'country_code'])
++				if (c[key] && c[key] != iso)
++					invalid = true;
++			if (length(c.hostapd_options || []) || length(c.supplicant_options || []))
++				invalid = true;
++		}
++		if (invalid) {
++			log('LN6001 regulatory configuration rejected');
++			netifd.set_retry(false);
++			return 1;
++		}
++		config.country_code = iso;
++		config.country = iso;
++		delete config.txpower;
++		config.ieee80211d = true;
++		if (config.band == '5g')
++			config.ieee80211h = true;
++	}
+ 	setup_phy(data.phy, data.config, data.data);
+ 
+ 	let supplicant_mesh;
+diff --git a/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/hostapd.uc b/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/hostapd.uc
+index 3c9e6cb..114ab32 100644
+--- a/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/hostapd.uc
++++ b/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/hostapd.uc
+@@ -67,7 +67,13 @@ function device_log_append(config) {
+ 
+ /* setup country code */
+ function device_country_code(config) {
+-	let status = global.ubus.call('network.wireless', 'status');
++	let locked = fs.access('/lib/preinit/81_ln6001_region') &&
++		trim(fs.readfile('/tmp/sysinfo/board_name') || '') == 'linksys,ln6001';
++	// Let hostapd choose a discoverable primary within the permitted spectrum.
++	if (locked && config.band == '6g' && config.channel === 0)
++		append('acs_exclude_6ghz_non_psc', 1);
++
++	let status = locked ? {} : global.ubus.call('network.wireless', 'status');
+ 	for (let name, radio in status) {
+ 		if (!radio.config.country)
+ 			continue;
+diff --git a/package/network/config/wifi-scripts/files/etc/rc.wps/50-wps_sta b/package/network/config/wifi-scripts/files/etc/rc.wps/50-wps_sta
+index 67a21e3..28cde2e 100755
+--- a/package/network/config/wifi-scripts/files/etc/rc.wps/50-wps_sta
++++ b/package/network/config/wifi-scripts/files/etc/rc.wps/50-wps_sta
+@@ -45,7 +45,9 @@ ubusobjs="$( ubus -S list wpa_supplicant.* )"
+ for ubusobj in $ubusobjs; do
+ 	ifname="$(echo $ubusobj | cut -d'.' -f2 )"
+ 	multi_ap=""
+-	if [ -e "/var/run/wpa_supplicant-${ifname}.conf.is_multiap" ]; then
++	if [ -e "/var/run/wpa_supplicant-${ifname}.conf.is_multiap" ] ||
++		grep -q '^[[:space:]]*multi_ap_backhaul_sta=1[[:space:]]*$' \
++			"/var/run/wpa-supplicant-${ifname}.conf" 2>/dev/null; then
+ 		ubus -S call $ubusobj wps_start '{ "multi_ap": true }' && wps_done=1
+ 	else
+ 		ubus -S call $ubusobj wps_start && wps_done=1
+diff --git a/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc b/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc
+index da5d097..35301e8 100644
+--- a/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc
++++ b/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc
+@@ -115,6 +115,15 @@ for (let phy_name, phy in wlan) {
+ 		if (provision_country)
+ 			country = provision_country;
+ 
++		if (trim(readfile('/tmp/sysinfo/board_name') || '') == 'linksys,ln6001' &&
++		    readfile('/lib/preinit/81_ln6001_region')) {
++			country = trim(readfile('/tmp/ln6001-radio/country') || '');
++			// Never seed a new 6 GHz radio with the special 5935 MHz channel.
++			if (band_name == '6g')
++				channel = 'auto';
++			defaults = null;
++		}
++
+ 		if (!country && band_name != '2g')
+ 			defaults = null;
+ 
+diff --git a/package/network/services/hostapd/Makefile b/package/network/services/hostapd/Makefile
+index 37cdf5a..867b65d 100644
+--- a/package/network/services/hostapd/Makefile
++++ b/package/network/services/hostapd/Makefile
+@@ -5,7 +5,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=hostapd
+-PKG_RELEASE:=5
++PKG_RELEASE:=7
+ 
+ PKG_SOURCE_URL:=https://w1.fi/hostap.git
+ PKG_SOURCE_PROTO:=git
+diff --git a/package/network/services/hostapd/files/hostapd.uc b/package/network/services/hostapd/files/hostapd.uc
+index ed9de14..07f4cc2 100644
+--- a/package/network/services/hostapd/files/hostapd.uc
++++ b/package/network/services/hostapd/files/hostapd.uc
+@@ -5,6 +5,31 @@ import { wdev_remove, is_equal, vlist_new, phy_is_fullmac, phy_open, wdev_set_ra
+ 
+ let ubus = libubus.connect(null, 60);
+ 
++// Only a supervised RAM trial can keep a fixed client BSS during a
++// backhaul gap. Never start an AP, change channels or handle a DFS event.
++function ln6001_hold_ap(config, iface, previous, args)
++{
++	if (args.frequency || (args.up && !args.no_link) ||
++		!config.radio.channel_follow || length(config.bss) != 1)
++		return false;
++
++	let name = config.bss[0].ifname;
++	let fixed = name == 'front1' && config.radio.channel == 36 ? 5180 :
++				name == 'front2' && config.radio.channel == 37 ? 6135 : 0;
++	if (!fixed || previous != fixed || config.radio.frequency != fixed ||
++		iface.state() != 'ENABLED')
++		return false;
++
++	let owner = trim(readfile('/var/run/ln6001-mlo-trial/owner') || '');
++	return !!(match(owner, /^[1-9][0-9]*$/) &&
++			trim(readfile('/tmp/sysinfo/board_name') || '') == 'linksys,ln6001' &&
++			index(config.radio.data || [], 'country_code=JP') >= 0 &&
++			index(split(readfile('/proc/' + owner + '/cmdline') || '', '\x00'),
++					'/usr/libexec/ln6001-mlo-trial') >= 0 &&
++			access('/sys/class/net/br-lab/brif/' + name) &&
++			access('/sys/class/net/br-lab/brif/mlsta10'));
++}
++
+ function ex_handler(e)
+ {
+ 	e = split(`${e}\n${e.stacktrace[0].context}`, '\n');
+@@ -2633,6 +2658,9 @@ let main_obj = {
+ 			if (!iface)
+ 				return 0;
+ 
++			if (ln6001_hold_ap(config, iface, hostapd.data.apsta_freq[phy], req.args))
++				return 0;
++
+ 			if (!req.args.up) {
+ 				delete hostapd.data.apsta_freq[phy];
+ 				hostapd.data.apsta_stopped[phy] = true;

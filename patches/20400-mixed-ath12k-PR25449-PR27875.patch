@@ -1,0 +1,415 @@
+Subject: [PATCH] wifi: ath12k: support LN6001 radios and backhaul
+
+This single diff is against the OpenWrt driver after its stock patches.
+It includes the two attributed changes below, deferred startup on radios
+awaiting a channel list, native Wi-Fi framing on LN6001 and filtering
+of sibling and local AP beacon RSSI. Original trailers apply to their
+respective changes.
+
+6 GHz transmit power
+--------------------
+From: Christopher Griffin <christophergriffin05@gmail.com>
+Date: Sun, 29 Nov 2026 18:49:03 -0600
+Subject: [PATCH ath-next v2] wifi: ath12k: don't zero the 6 GHz TX power on a vdev restart
+
+An AP leaves the computed power level count in its TPC state. A vdev
+restart can mistake that count for a received transmit power envelope
+and clamp power to zero. Track whether the parser supplied a TPE so
+that restarts still use the applicable regulatory limits.
+
+Fixes: aeda163bb0c7 ("wifi: ath12k: fill parameters for vdev set TPC power WMI command")
+Fixes: a44958c83e52 ("wifi: ath12k: Send WMI_VDEV_SET_TPC_POWER_CMD for AP vdev")
+Link: https://lore.kernel.org/r/20261129-ath12k-6ghz-tpc-vdev-restart-v2-1-069877cfc1c2@gmail.com
+Signed-off-by: Christopher Griffin <christophergriffin05@gmail.com>
+
+Platform addresses
+------------------
+From: Satoshi Ikeuchi <satosan.ikm@gmail.com>
+Date: Sun, 1 Nov 2026 22:45:00 +0900
+Subject: [PATCH] wifi: ath12k: use platform MAC addresses for multiple radios
+
+Read the optional platform MAC address during probe, before asynchronous
+firmware startup, so an unavailable NVMEM provider can defer probing.
+Keep it separate from the address supplied by the firmware.
+
+Use a valid platform address as the chip's base, retaining the existing
+pdev-index derivation for its radios. If any chip in a wiphy supplies a
+platform address, publish the final per-radio addresses and use the first
+one as perm_addr. This covers both single-chip multi-radio devices and
+multi-device groups. Devices without a valid platform address retain the
+existing firmware address selection and userspace allocation behavior.
+
+Adapt Kenneth Kasilag's per-radio address publication from OpenWrt
+PR #23786 for backports 7.2. Extend the lookup to multi-radio chips,
+move it into the probe path, and free the published array on normal
+cleanup as well as setup failure. No board-specific identification
+is needed.
+
+Link: https://github.com/openwrt/openwrt/pull/23786
+Signed-off-by: Satoshi Ikeuchi <satosan.ikm@gmail.com>
+
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -11,6 +11,7 @@
+ #include <linux/firmware.h>
+ #include <linux/of.h>
+ #include <linux/of_graph.h>
++#include <linux/etherdevice.h>
+ #include "ahb.h"
+ #include "core.h"
+ #include "dp_tx.h"
+@@ -1810,6 +1811,12 @@
+ int ath12k_core_pre_init(struct ath12k_base *ab)
+ {
+ 	const struct ath12k_mem_profile_based_param *param;
++	int ret;
++
++	/* Read the optional platform address while probe can still defer. */
++	ret = device_get_mac_address(ab->dev, ab->platform_mac_addr);
++	if (ret == -EPROBE_DEFER)
++		return ret;
+ 
+ 	param = &ath12k_mem_profile_based_param[ab->target_mem_mode];
+ 	ab->profile_param = param;
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -758,6 +758,7 @@
+ 	enum ath12k_11d_state state_11d;
+ 	u8 alpha2[REG_ALPHA2_LEN];
+ 	bool regdom_set_by_user;
++	bool start_deferred;
+ 	struct completion regd_update_completed;
+ 
+ 	struct completion fw_stats_complete;
+@@ -1026,6 +1027,7 @@
+ 	unsigned long long free_vdev_stats_id_map;
+ 	wait_queue_head_t peer_mapping_wq;
+ 	u8 mac_addr[ETH_ALEN];
++	u8 platform_mac_addr[ETH_ALEN];
+ 	bool wmi_ready;
+ 	u32 wlan_init_status;
+ 	int irq_num[ATH12K_IRQ_NUM_MAX];
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -7,6 +7,7 @@
+ #include <net/mac80211.h>
+ #include <net/cfg80211.h>
+ #include <linux/etherdevice.h>
++#include <linux/of.h>
+ 
+ #include "mac.h"
+ #include "core.h"
+@@ -9717,6 +9718,8 @@
+ 	return ret;
+ }
+ 
++static int ath12k_mac_finish_start(struct ath12k *ar, bool initial);
++
+ static int ath12k_mac_start(struct ath12k *ar)
+ {
+ 	struct ath12k_hw *ah = ar->ah;
+@@ -9776,17 +9779,34 @@
+ 
+ 	/* TODO: Do we need to enable ANI? */
+ 
+-	ret = ath12k_reg_update_chan_list(ar, false);
++	return ath12k_mac_finish_start(ar, true);
++err:
++	return ret;
++}
+ 
+-	/* The ar state alone can be turned off for non supported country
+-	 * without returning the error value. As we need to update the channel
+-	 * for the next ar.
+-	 */
+-	if (ret) {
+-		if (ret == -EINVAL)
+-			ret = 0;
+-		goto err;
++/* A split radio can start with no permitted channels until the driver's
++ * country update has been applied. Defer only this case, never a firmware
++ * command failure. Retry the normal channel check before creating a vdev.
++ */
++static int ath12k_mac_finish_start(struct ath12k *ar, bool initial)
++{
++	struct ath12k_base *ab = ar->ab;
++	struct ath12k_pdev *pdev = ar->pdev;
++	int ret;
++
++	lockdep_assert_held(&ar->ah->hw_mutex);
++	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
++
++	ar->start_deferred = false;
++	ret = ath12k_reg_update_chan_list(ar, false);
++	if (ret == -ENODATA) {
++		ar->start_deferred = true;
++		ath12k_info(ab, "pdev %u start deferred, no permitted channels\n",
++			    pdev->pdev_id);
++		return initial ? 0 : -EAGAIN;
+ 	}
++	if (ret)
++		return ret;
+ 
+ 	ar->num_started_vdevs = 0;
+ 	ar->num_created_vdevs = 0;
+@@ -10006,6 +10026,7 @@
+ 	}
+ 	spin_unlock_bh(&ar->data_lock);
+ 
++	ar->start_deferred = false;
+ 	rcu_assign_pointer(ar->ab->pdevs_active[ar->pdev_idx], NULL);
+ 
+ 	synchronize_rcu();
+@@ -10401,6 +10422,25 @@
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
+ 
++	/* Scan, fixed channel and ROC all create vdevs here. Firmware
++	 * responses cannot be routed until the pdev has been published.
++	 */
++	if (!rcu_access_pointer(ab->pdevs_active[ar->pdev_idx])) {
++		guard(mutex)(&ah->hw_mutex);
++
++		if (!ar->start_deferred ||
++		    (ah->state != ATH12K_HW_STATE_ON &&
++		     ah->state != ATH12K_HW_STATE_RESTARTED))
++			return -ENETDOWN;
++
++		ret = ath12k_mac_finish_start(ar, false);
++		if (ret)
++			return ret;
++
++		ath12k_info(ab, "pdev %u completed deferred start\n",
++			    ar->pdev->pdev_id);
++	}
++
+ 	/* In NO_VIRTUAL_MONITOR, its necessary to restrict only one monitor
+ 	 * interface in each radio
+ 	 */
+@@ -12053,7 +12093,7 @@
+ 	start_freq = ath12k_mac_get_6ghz_start_frequency(&ctx->def);
+ 	pwr_reduction = bss_conf->pwr_reduction;
+ 
+-	if (arvif->reg_tpc_info.num_pwr_levels) {
++	if (reg_tpc_info->tpe_present) {
+ 		is_tpe_present = true;
+ 		num_pwr_levels = arvif->reg_tpc_info.num_pwr_levels;
+ 	} else {
+@@ -12242,6 +12282,7 @@
+ 		ath12k_warn(ab,
+ 			    "no transmit power envelope match client power type %d\n",
+ 			    client_type);
++		tpc_info->tpe_present = false;
+ 		return;
+ 	}
+ 
+@@ -12281,6 +12322,8 @@
+ 				   i, tpc_info->tpe[i]);
+ 		}
+ 	}
++
++	tpc_info->tpe_present = tpc_info->num_pwr_levels > 0;
+ }
+ 
+ int
+@@ -14553,15 +14596,20 @@
+ 			ath12k_mac_cleanup_iface_comb(radio[i].iface_combinations);
+ 
+ 		kfree(wiphy->radio);
++		kfree(wiphy->addresses);
++		wiphy->addresses = NULL;
++		wiphy->n_addresses = 0;
+ 	}
+ 
+ 	ath12k_mac_cleanup_iface_comb(wiphy->iface_combinations);
+ }
+ 
+-static int ath12k_mac_setup_iface_combinations(struct ath12k_hw *ah)
++static int ath12k_mac_setup_iface_combinations(struct ath12k_hw *ah,
++					       bool use_platform_mac)
+ {
+ 	struct ieee80211_iface_combination *combinations, *comb;
+ 	struct wiphy *wiphy = ah->hw->wiphy;
++	struct mac_address *addresses = NULL;
+ 	struct wiphy_radio *radio;
+ 	int n_combinations = 1;
+ 	struct ath12k *ar;
+@@ -14600,10 +14648,18 @@
+ 
+ 	/* there are multiple radios */
+ 
++	if (use_platform_mac) {
++		addresses = kzalloc_objs(*addresses, ah->num_radio);
++		if (!addresses) {
++			ret = -ENOMEM;
++			goto err_free_combinations;
++		}
++	}
++
+ 	radio = kzalloc_objs(*radio, ah->num_radio);
+ 	if (!radio) {
+ 		ret = -ENOMEM;
+-		goto err_free_combinations;
++		goto err_free_addresses;
+ 	}
+ 
+ 	for_each_ar(ah, ar, i) {
+@@ -14626,6 +14682,8 @@
+ 
+ 		radio[i].iface_combinations = comb;
+ 		radio[i].n_iface_combinations = 1;
++		if (addresses)
++			ether_addr_copy(addresses[i].addr, ar->mac_addr);
+ 	}
+ 
+ 	ret = ath12k_mac_setup_global_iface_comb(ah, radio, ah->num_radio, combinations);
+@@ -14637,6 +14695,8 @@
+ 
+ 	wiphy->radio = radio;
+ 	wiphy->n_radio = ah->num_radio;
++	wiphy->addresses = addresses;
++	wiphy->n_addresses = addresses ? ah->num_radio : 0;
+ 
+ out:
+ 	wiphy->iface_combinations = combinations;
+@@ -14653,6 +14713,9 @@
+ 
+ 	kfree(radio);
+ 
++err_free_addresses:
++	kfree(addresses);
++
+ err_free_combinations:
+ 	kfree(combinations);
+ 
+@@ -14791,6 +14854,7 @@
+ 	int ret, i, j;
+ 	u32 ht_cap = U32_MAX, antennas_rx = 0, antennas_tx = 0;
+ 	bool is_6ghz = false, is_raw_mode = false, is_monitor_disable = false;
++	bool use_platform_mac = false;
+ 	u8 *mac_addr = NULL;
+ 	u8 mbssid_max_interfaces = 0;
+ 
+@@ -14800,7 +14864,15 @@
+ 		u32 ht_cap_info = 0;
+ 
+ 		pdev = ar->pdev;
+-		if (ar->ab->pdevs_macaddr_valid) {
++		if (is_valid_ether_addr(ar->ab->platform_mac_addr)) {
++			ether_addr_copy(ar->mac_addr, ar->ab->platform_mac_addr);
++			ar->mac_addr[4] += ar->pdev_idx;
++			if (!is_valid_ether_addr(ar->mac_addr)) {
++				ret = -EINVAL;
++				goto err_cleanup_unregister;
++			}
++			use_platform_mac = true;
++		} else if (ar->ab->pdevs_macaddr_valid) {
+ 			ether_addr_copy(ar->mac_addr, pdev->mac_addr);
+ 		} else {
+ 			ether_addr_copy(ar->mac_addr, ar->ab->mac_addr);
+@@ -14846,10 +14918,13 @@
+ 	wiphy->available_antennas_rx = antennas_rx;
+ 	wiphy->available_antennas_tx = antennas_tx;
+ 
++	if (use_platform_mac)
++		mac_addr = ath12k_ah_to_ar(ah, 0)->mac_addr;
++
+ 	SET_IEEE80211_PERM_ADDR(hw, mac_addr);
+ 	SET_IEEE80211_DEV(hw, ab->dev);
+ 
+-	ret = ath12k_mac_setup_iface_combinations(ah);
++	ret = ath12k_mac_setup_iface_combinations(ah, use_platform_mac);
+ 	if (ret) {
+ 		ath12k_err(ab, "failed to setup interface combinations: %d\n", ret);
+ 		goto err_complete_cleanup_unregister;
+@@ -14879,7 +14954,12 @@
+ 	ieee80211_hw_set(hw, REPORTS_LOW_ACK);
+ 	ieee80211_hw_set(hw, NO_VIRTUAL_MONITOR);
+ 
+-	if (test_bit(WMI_TLV_SERVICE_ETH_OFFLOAD, ar->wmi->wmi_ab->svc_map)) {
++	/* LN6001 four-address traffic can arrive with the LLC header
++	 * still inside an Ethernet frame. Use the native Wi-Fi path on
++	 * both peers so mac80211 owns the header conversion.
++	 */
++	if (!of_machine_is_compatible("linksys,ln6001") &&
++	    test_bit(WMI_TLV_SERVICE_ETH_OFFLOAD, ar->wmi->wmi_ab->svc_map)) {
+ 		ieee80211_hw_set(hw, SUPPORTS_TX_ENCAP_OFFLOAD);
+ 		ieee80211_hw_set(hw, SUPPORTS_RX_DECAP_OFFLOAD);
+ 	}
+--- a/drivers/net/wireless/ath/ath12k/mac.h
++++ b/drivers/net/wireless/ath/ath12k/mac.h
+@@ -119,6 +119,7 @@
+ /**
+  * struct ath12k_reg_tpc_power_info - regulatory TPC power info
+  * @is_psd_power: is PSD power or not
++ * @tpe_present: @num_pwr_levels and @tpe are from a parsed TPE element
+  * @eirp_power: Maximum EIRP power (dBm), valid only if power is PSD
+  * @ap_power_type: type of power (SP/LPI/VLP)
+  * @num_pwr_levels: number of power levels
+@@ -129,6 +130,7 @@
+  */
+ struct ath12k_reg_tpc_power_info {
+ 	bool is_psd_power;
++	bool tpe_present;
+ 	u8 eirp_power;
+ 	enum wmi_reg_6g_ap_type ap_power_type;
+ 	u8 num_pwr_levels;
+--- a/drivers/net/wireless/ath/ath12k/reg.c
++++ b/drivers/net/wireless/ath/ath12k/reg.c
+@@ -65,7 +65,7 @@
+ 
+ 		for_each_ar(ah, ar, i) {
+ 			ret = ath12k_reg_update_chan_list(ar, true);
+-			if (ret && ret != -EINVAL) {
++			if (ret && ret != -ENODATA) {
+ 				ath12k_warn(ar->ab,
+ 					    "failed to update chan list for pdev %u, ret %d\n",
+ 					    i, ret);
+@@ -167,7 +167,7 @@
+ 	if (!num_channels) {
+ 		ath12k_dbg(ar->ab, ATH12K_DBG_REG,
+ 			   "pdev is not supported for this country\n");
+-		return -EINVAL;
++		return -ENODATA;
+ 	}
+ 
+ 	arg = kzalloc_flex(*arg, channel, num_channels);
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -8463,7 +8463,7 @@
+ 	struct ath12k_link_vif *arvif;
+ 	struct ath12k_link_sta *arsta;
+ 	struct ath12k *ar;
+-	int vdev_id;
++	u32 vdev_id;
+ 	int j;
+ 
+ 	if (!ev) {
+@@ -8487,12 +8487,27 @@
+ 		return -EPROTO;
+ 	}
+ 
++	/* A multi-radio report may include vdevs owned by a sibling
++	 * radio. Do not discard the requested radio's other samples.
++	 */
++	if (vdev_id >= 64)
++		return -EPROTO;
++	if (!(READ_ONCE(ar->allocated_vdev_map) & BIT_ULL(vdev_id)) &&
++	    ath12k_mac_get_ar_by_vdev_id(ab, vdev_id))
++		return 0;
++
+ 	arvif = ath12k_mac_get_arvif(ar, vdev_id);
+ 	if (!arvif) {
+ 		ath12k_warn(ab, "not found vif for vdev id %d\n", vdev_id);
+ 		return -EPROTO;
+ 	}
+ 
++	/* AP vdevs report our own BSSID, not a station peer. A mixed
++	 * AP/STA report can still contain valid backhaul samples.
++	 */
++	if (arvif->ahvif->vdev_type == WMI_VDEV_TYPE_AP)
++		return 0;
++
+ 	ath12k_dbg(ab, ATH12K_DBG_WMI,
+ 		   "stats bssid %pM vif %p\n",
+ 		   arvif->bssid, arvif->ahvif->vif);

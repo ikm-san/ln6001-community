@@ -1,0 +1,145 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Build a new archive from a trusted same-unit backup in matching OSS rescue RAM.
+# Never source legacy shell files, copy drivers or commit the recovery configuration.
+set -eu
+umask 077
+fail() { echo "Settings migration stopped: $1" >&2; exit 1; }
+[ "$#" = 3 ] || fail 'expected stock|community source.tgz output.tgz'
+mode="$1"; src="$2"; out="$3"
+case "$mode" in stock|community) ;; *) fail 'unknown source' ;; esac
+. /lib/upgrade/ln6001.sh
+if [ "$mode" = community ] && [ "$src" = /etc/.ln6001-migration/settings.tgz ] &&
+   [ -f /etc/uci-defaults/99-ln6001-migration ]; then
+    ln6001_active_slot >/dev/null || fail 'unconfirmed running slot'
+else
+    ln6001_rambooted || fail 'rescue RAM required'
+fi
+test -n "$(cat /tmp/ln6001-radio/country)" || fail 'missing factory region'
+case "$out" in /tmp/*) ;; *) fail 'output must be temporary' ;; esac
+[ ! -e "$out" ] && [ ! -L "$out" ] || fail 'output exists'
+gzip -t "$src" || fail 'gzip'
+dir="$(mktemp -d /tmp/ln6001-settings.XXXXXX)"
+trap 'rm -rf "$dir"' EXIT
+mkdir -p "$dir/in" "$dir/src" "$dir/etc/config" "$dir/state"
+tar tzf "$src" >"$dir/list"
+packages="network wireless dhcp system"
+[ "$mode" != community ] || packages="$packages firewall"
+for pkg in $packages; do
+    name=etc/config/$pkg
+    [ "$(grep -xc "$name" "$dir/list")" = 1 ] || fail "$pkg missing or duplicate"
+    tar xOzf "$src" "$name" >"$dir/src/$pkg"
+    test -s "$dir/src/$pkg" || fail "$pkg empty"
+    if [ "$mode" = community ] && { [ "$pkg" = firewall ] || [ "$pkg" = dhcp ]; };then
+        uci -c "$dir/src" -t "$dir/in" -q export "$pkg" >"$dir/$pkg.export"
+        if [ "$pkg" = firewall ] && grep -Eq "^config '?include'?([[:space:]]|$)" "$dir/$pkg.export";then
+            fail 'review custom firewall includes'
+        fi
+        cp "$dir/src/$pkg" "$dir/$name"
+    else
+        cp "/etc/config/$pkg" "$dir/$name"
+    fi
+done
+old() { uci -q -c "$dir/src" -t "$dir/in" get "$1"; }
+new() { uci -q -c "$dir/etc/config" -t "$dir/state" "$@"; }
+copy() {
+    v="$(old "$1")" || fail "missing $1"
+    new set "${2:-$1}=$v" || fail "could not stage $1"
+}
+[ "$(old network.lan.proto)" = static ] && [ "$(old network.wan.proto)" = dhcp ] || fail 'unsupported LAN or WAN'
+address="$(old network.lan.ipaddr)"
+case "$address" in
+    */24) address="${address%/24}" ;;
+    */*) fail 'expected /24' ;;
+    *) [ "$(old network.lan.netmask)" = 255.255.255.0 ] || fail 'expected /24' ;;
+esac
+printf '%s\n' "$address" | awk -F. 'NF==4 && ($1==10 || ($1==192 && $2==168) || ($1==172 && $2>=16 && $2<=31)) {for(i=1;i<=4;i++) if ($i !~ /^[0-9]+$/ || $i>255) exit 1; if($4>0 && $4<255)ok++} END{exit ok!=1}' || fail 'private LAN address'
+for field in dhcp.lan.start dhcp.lan.limit dhcp.lan.leasetime;do copy "$field";done
+new set "network.lan.ipaddr=$address/24"
+if new get network.lan.netmask >/dev/null; then new delete network.lan.netmask;fi
+for field in hostname timezone zonename; do
+    if old "system.@system[0].$field" >/dev/null; then copy "system.@system[0].$field";fi
+done
+if [ "$mode" = community ]; then
+    for opt in network.globals.ula_prefix network.lan.ip6assign network.wan6.reqaddress network.wan6.reqprefix; do
+        if old "$opt" >/dev/null;then copy "$opt";fi
+    done
+fi
+seen=" "
+for i in 0 1 2; do
+    o="wireless.@wifi-iface[$i]"
+    [ "$(old "$o.mode")" = ap ] && [ "$(old "$o.network")" = lan ] || fail 'expected primary LAN APs'
+    dev="$(old "$o.device")"
+    if [ "$mode" = stock ]; then
+        case "$dev:$(old "wireless.$dev.hwmode")" in
+            wifi0:11axg) band=2g ;;
+            wifi1:11bea) band=5g ;;
+            wifi2:11bea) [ "$(old wireless.wifi2.band)" = 3 ] || fail 'unexpected 6 GHz mapping'; band=6g ;;
+            *) fail 'unrecognized stock radio' ;;
+        esac
+    else
+        band="$(old "wireless.$dev.band")"
+    fi
+    case "$band" in 2g|5g|6g) ;; *) fail 'unknown band';;esac
+    case "$seen" in *" $band "*) fail 'duplicate radio';;esac
+    seen="$seen$band "
+    n=
+    for j in 0 1 2;do
+        a="wireless.@wifi-iface[$j]"
+        d="$(new get "$a.device")"
+        if [ "$(new get "wireless.$d.band")" = "$band" ];then
+            [ -z "$n" ] && [ "$(new get "$a.mode")" = ap ] && [ "$(new get "$a.network")" = lan ] || fail 'ambiguous AP'
+            n="$a"
+        fi
+    done
+    [ -n "$n" ] || fail 'missing target radio'
+    enc="$(old "$o.encryption")"
+    secret=key
+    case "$mode:$band:$enc" in
+        stock:6g:ccmp) [ "$(old "$o.sae")" = 1 ] || fail '6 GHz requires SAE'; secret=sae_password;enc=sae ;;
+        stock:*:psk2+ccmp)
+            [ "$(old "$o.sae")" = 1 ] && [ "$(old "$o.key")" = "$(old "$o.sae_password")" ] || fail 'different transition secrets'
+            enc=sae-mixed ;;
+        community:*:sae|community:*:sae-mixed|community:*:psk2|community:*:psk2+ccmp) ;;
+        *) fail 'unsupported AP security' ;;
+    esac
+    [ "$band" != 6g ] || [ "$enc" = sae ] || fail '6 GHz requires SAE'
+    key="$(old "$o.$secret")"
+    [ "${#key}" -ge 8 ] && [ "${#key}" -le 63 ] || fail 'invalid key length'
+    printf "%s\n" "$o $n $secret" >> "$dir/radios"
+    copy "$o.ssid" "$n.ssid"
+    new set "$n.key=$key"
+    new set "$n.encryption=$enc"
+    new set "$n.ieee80211w=$(old "$o.ieee80211w")"
+    if old "$o.hidden" >/dev/null; then copy "$o.hidden" "$n.hidden"; fi
+    # Require local administrator setup and manual radio activation.
+    new set "$n.disabled=1"
+done
+if old 'wireless.@wifi-iface[3]' >/dev/null;then
+    [ "$mode" = community ] || fail 'extra stock interfaces'
+    for i in 3 4;do
+        name="$(uci -q -c "$dir/src" -t "$dir/in" show "wireless.@wifi-iface[$i]" | sed -n '1s/^wireless\.\([^=]*\)=wifi-iface$/\1/p')"
+        case "$name" in bhap|bhsta) ;; *) fail 'extra AP requires review' ;;esac
+        [ "$(old "wireless.$name.disabled")" = 1 ] || fail 'active mesh requires review'
+    done
+    if old 'wireless.@wifi-iface[5]' >/dev/null;then fail 'unexpected AP';fi
+fi
+for pkg in network wireless dhcp system; do new commit "$pkg";done
+# Discard the staging view and verify the committed files as a fresh reader.
+mkdir "$dir/read"
+saved() { uci -q -c "$dir/etc/config" -t "$dir/read" get "$1"; }
+for field in dhcp.lan.start dhcp.lan.limit dhcp.lan.leasetime;do
+    [ "$(old "$field")" = "$(saved "$field")" ] || fail "readback $field"
+done
+[ "$(saved network.lan.ipaddr)" = "$address/24" ] || fail 'LAN readback'
+while read -r o n secret;do
+    [ "$(old "$o.ssid")" = "$(saved "$n.ssid")" ] &&
+        [ "$(old "$o.$secret")" = "$(saved "$n.key")" ] &&
+        [ "$(saved "$n.disabled")" = 1 ] || fail 'AP readback'
+done < "$dir/radios"
+set --
+for pkg in $packages;do set -- "$@" "etc/config/$pkg";done
+(cd "$dir" && tar czf settings.tgz "$@")
+gzip -t "$dir/settings.tgz"
+(set -C; cat "$dir/settings.tgz" >"$out")
+echo 'Staged LAN, DHCP pool, system preferences and three disabled APs. Review remaining settings separately.'

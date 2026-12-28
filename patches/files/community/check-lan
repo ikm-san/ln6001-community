@@ -1,0 +1,37 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Read-only check for a fresh LN6001 boot with the default LAN bridge.
+set -eu
+
+fail() {
+	echo "FAIL $*" >&2
+	exit 1
+}
+
+[ "$(cat /tmp/sysinfo/board_name)" = linksys,ln6001 ] || fail "expected an LN6001"
+factory=
+for cell in /sys/bus/nvmem/devices/mmcblk0p*/cells/hw_mac_addr@*,0; do
+	[ -r "$cell" ] || continue
+	label=${cell%/cells/*}/of_node/partname
+	[ -r "$label" ] || continue
+	[ "$(tr -d '\000' < "$label")" = devinfo ] || continue
+	[ -z "$factory" ] || fail "multiple factory address cells"
+	factory=$(hexdump -v -e '1/1 "%02x"' "$cell") || fail "cannot read factory address"
+	[ "${#factory}" -eq 12 ] || fail "invalid factory address length"
+done
+case "$factory" in
+	''|000000000000|?[13579bdf]*) fail "missing or invalid factory address" ;;
+esac
+
+for port in lan1 lan2 lan3 lan4 br-lan; do
+	dir=/sys/class/net/$port
+	[ -r "$dir/address" ] || fail "$port is missing"
+	[ "$(tr -d ':\n' < "$dir/address")" = "$factory" ] || fail "$port differs from the factory address"
+	[ "$port" = br-lan ] || [ "$(cat "$dir/addr_assign_type")" = 0 ] || fail "$port has a runtime override"
+done
+
+log=$(dmesg) || fail "cannot read the kernel log"
+if printf '%s\n' "$log" | grep -Eiq 'qcom_ppe.*(using random|invalid (mac |ethernet )?address)'; then
+	fail "the Ethernet driver reported an address fallback"
+fi
+echo "PASS all four LAN ports and br-lan match the factory address"

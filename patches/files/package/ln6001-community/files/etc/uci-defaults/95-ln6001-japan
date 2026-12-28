@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+[ "$(cat /tmp/ln6001-radio/country 2>/dev/null)" = JP ] || exit 0
+case "$(uci -q get 'system.@system[0].zonename')" in
+    ''|UTC|Etc/UTC)
+        uci set 'system.@system[0].timezone=JST-9'
+        uci set 'system.@system[0].zonename=Asia/Tokyo'
+        uci commit system ;;
+esac
+exit 0

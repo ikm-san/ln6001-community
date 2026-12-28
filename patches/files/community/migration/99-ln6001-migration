@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+[ -f /etc/.ln6001-migration/settings.tgz ] || exit 0
+/lib/ln6001-import && exit 0
+echo "LN6001 migration failed. Check the backup before enabling services." >/dev/console
+exit 1

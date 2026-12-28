@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Invoke under fakeroot in a fresh directory containing the verified root.
+set -eu
+here="$(cd "$(dirname "$0")" && pwd)"
+base="$here/../../target/linux/qualcommbe/ipq95xx/base-files"
+unsquashfs -no-progress -d fs root
+test -c fs/dev/console
+grep -q 'boot_run_hook preinit_mount_root' fs/lib/preinit/80_mount_root
+cmp "$base/lib/upgrade/ln6001.sh" fs/lib/upgrade/ln6001.sh
+install -m755 "$base/etc/init.d/bootcount" fs/etc/init.d/bootcount
+install -m644 "$here/79_ln6001_migration" fs/lib/preinit/79_ln6001_migration
+install -m755 "$here/99-ln6001-migration" fs/etc/uci-defaults/99-ln6001-migration
+install -m755 "$here/import" fs/lib/ln6001-import
+install -m755 "$here/../migrate-settings" fs/lib/ln6001-settings
+mksquashfs4 fs migrated -no-progress -noappend -all-root -no-xattrs -comp xz -b 256k -processors 4 -mkfs-time "$1" -all-time "$1"

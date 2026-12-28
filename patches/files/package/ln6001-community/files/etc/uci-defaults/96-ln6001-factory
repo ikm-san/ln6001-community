@@ -1,0 +1,108 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Only a clean on-device boot gets the marker. Never reset an existing account.
+[ -f /tmp/ln6001-fresh ] || exit 0
+[ ! -e /etc/.ln6001-migration ] || exit 0
+[ "$(cat /tmp/sysinfo/board_name)" = linksys,ln6001 ] || exit 0
+grep -q '^root::' /etc/shadow || exit 0
+umask 077
+export LC_ALL=C
+. /lib/functions/ln6001-region.sh
+
+factory_fields() {
+    tr '\000' '\n' | awk '
+        { sub(/\r$/, "") }
+        /^admin1_passphrase=/ { a++; admin=substr($0,index($0,"=")+1) }
+        /^default_passphrase=/ { p++; key=substr($0,index($0,"=")+1) }
+        /^default_ssid=/ { s++; ssid=substr($0,index($0,"=")+1) }
+        END {
+            if (a!=1 || length(admin)<8 || length(admin)>63 || admin !~ /^[!-~]+$/) exit 1
+            print admin
+            if (s!=1 || length(ssid)>32 || ssid !~ /^[ -~]+$/ ||
+                p!=1 || length(key)<8 || length(key)>63 || key !~ /^[!-~]+$/ ||
+                (ssid key) ~ /[\047\\]/) exit 1
+            print ssid
+            print key
+        }'
+}
+
+setup() {
+    IFS= read -r admin || return 1
+    printf '%s\n' "$admin" "$admin" | passwd -a sha512 root >/dev/null 2>&1 || return 1
+    unset admin
+    grep -q '^root:\$6\$' /etc/shadow || return 1
+    IFS= read -r ssid && IFS= read -r key || return 1
+    country="$(cat /tmp/ln6001-radio/country)" || return 1
+    [ -n "$country" ] || return 1
+    # ath12k may finish probing after the first wifi config invocation.
+    # Wait for committed defaults before inspecting or changing any AP.
+    tries=0
+    until uci -q get wireless.default_radio2.disabled >/dev/null; do
+        [ "$tries" -lt 20 ] || return 1
+        sleep 1
+        tries=$((tries + 1))
+        if [ "$tries" = 5 ] || [ "$tries" = 15 ]; then
+            /sbin/wifi config >/dev/null 2>&1 || :
+        fi
+    done
+    seen=
+    for radio in radio0 radio1 radio2; do
+        dev=wireless.$radio
+        ap=wireless.default_$radio
+        [ "$(uci -q get "$dev.country")" = "$country" ] &&
+        [ "$(uci -q get "$ap.device")" = "$radio" ] &&
+        [ "$(uci -q get "$ap.mode")" = ap ] &&
+        [ "$(uci -q get "$ap.network")" = lan ] &&
+        [ "$(uci -q get "$ap.disabled")" = 1 ] &&
+        [ "$(uci -q get "$ap.ssid")" = OpenWrt ] &&
+        [ -z "$(uci -q get "$ap.key")" ] || return 1
+        band="$(uci -q get "$dev.band")"
+        case "$band" in 2g|5g|6g) ;; *) return 1 ;; esac
+        case "$seen" in *"$band"*) return 1 ;; esac
+        # ath12k may finish probing after the first wifi config invocation.
+    # Wait for committed defaults before inspecting or changing any AP.
+    tries=0
+    until uci -q get wireless.default_radio2.disabled >/dev/null; do
+        [ "$tries" -lt 20 ] || return 1
+        sleep 1
+        tries=$((tries + 1))
+        if [ "$tries" = 5 ] || [ "$tries" = 15 ]; then
+            /sbin/wifi config >/dev/null 2>&1 || :
+        fi
+    done
+    seen="$seen $band"
+    done
+    chmod 600 /etc/config/wireless || return 1
+    # Keep credentials off the process command line. Commit all APs together.
+    for radio in radio0 radio1 radio2; do
+        ap=wireless.default_$radio
+        case "$(uci -q get "wireless.$radio.band")" in
+            6g) enc=sae; pmf=2 ;;
+            2g|5g) enc=sae-mixed; pmf=1 ;;
+            *) return 1 ;;
+        esac
+        printf "set %s.ssid='%s'\nset %s.key='%s'\n" "$ap" "$ssid" "$ap" "$key"
+        printf 'set %s.encryption=%s\nset %s.ieee80211w=%s\n' "$ap" "$enc" "$ap" "$pmf"
+    done | uci -q batch || return 1
+    for radio in radio0 radio1 radio2; do
+        ap=wireless.default_$radio
+        [ "$(uci -q get "$ap.ssid")" = "$ssid" ] &&
+        [ "$(uci -q get "$ap.key")" = "$key" ] || return 1
+        case "$(uci -q get wireless.$radio.band):$(uci -q get "$ap.encryption"):$(uci -q get "$ap.ieee80211w")" in
+            6g:sae:2|2g:sae-mixed:1|5g:sae-mixed:1) ;;
+            *) return 1 ;;
+        esac
+    done
+    for radio in radio0 radio1 radio2; do
+        uci -q set "wireless.default_$radio.disabled=0" || return 1
+    done
+    uci -q commit wireless
+}
+
+part="$(ln_devinfo)" && factory_fields < "$part" | setup && exit 0
+uci -q revert wireless
+if grep -q '^root::' /etc/shadow; then
+    passwd -l root >/dev/null 2>&1
+fi
+logger -t ln6001 'Factory setup incomplete. Check local access before enabling Wi-Fi.'
+exit 0

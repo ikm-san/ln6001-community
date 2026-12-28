@@ -1,0 +1,52 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Independently probe each IP family. A probe failure is a reachability hint.
+set -u
+[ "$(cat /tmp/sysinfo/board_name)" = linksys,ln6001 ] || exit 1
+
+reachable() {
+    family="$1"
+    shift
+    ip "-$family" route show default | grep -q '^default ' || return 1
+    for address in "$@"; do
+        ping "-$family" -q -c 1 -W 2 "$address" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+
+display() {
+    for lamp in /sys/class/leds/*:status; do
+        [ -w "$lamp/brightness" ] || continue
+        if [ -r "$lamp/trigger" ] && ! grep -Fq '[none]' "$lamp/trigger"; then
+            continue
+        fi
+        case "${lamp##*/}" in
+            red:status|green:status|blue:status|white:status) ;;
+            *) continue ;;
+        esac
+        level=0
+        [ "${lamp##*/}" != "$1:status" ] || level="$(cat "$lamp/max_brightness")"
+        echo "$level" > "$lamp/brightness"
+    done
+}
+
+last=unknown
+sleep 30
+while :; do
+    v4=0; v6=0
+    reachable 4 1.1.1.1 9.9.9.9 && v4=1
+    reachable 6 2606:4700:4700::1111 2620:fe::fe && v6=1
+    case "$v4$v6" in
+        11) state=white ;;
+        10) state=green ;;
+        01) state=blue ;;
+        00) state=red ;;
+    esac
+    if [ "$state" = "$last" ]; then
+        display "$state"
+        sleep 120
+    else
+        last="$state"
+        sleep 10
+    fi
+done

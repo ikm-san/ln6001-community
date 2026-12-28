@@ -1,0 +1,25 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Run after sysfixtime, before networking. An initramfs can have zero mtimes.
+START=01
+
+ln6001_seed_clock() {
+    local release="$1" floor now
+
+    [ -r "$release" ] || return 0
+    floor="$(sed -n 's/^OPENWRT_BUILD_DATE="\([0-9]*\)"$/\1/p' "$release")" || return 0
+    case "$floor" in
+        *[!0-9]*) return 0 ;;
+        [1-9]?????????) ;;
+        *) return 0 ;;
+    esac
+
+    now="$(date +%s)" || return 0
+    [ "$now" -lt "$floor" ] || return 0
+    date -s "@$floor" >/dev/null
+}
+
+boot() {
+    ln6001_seed_clock /usr/lib/os-release
+}

@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# On an armed RAM trial only. Test both branches as the actual AP service user.
+set -eu
+[ "$(cat /tmp/sysinfo/board_name)" = linksys,ln6001 ]
+[ "$(awk '$2=="/"{print $3}' /proc/mounts)" = tmpfs ]
+[ "$(cat /tmp/ln6001-radio/country)" = JP ]
+run=/var/run/ln6001-mlo-trial
+[ -r "$run/owner" ]
+f="$(mktemp /var/run/ln6001-ap-test.XXXXXX)"
+trap 'rm -f "$f"' EXIT
+echo 'import { readfile, access } from "fs";' >"$f"
+sed -n '/^function ln6001_hold_ap/,/^}/p' /usr/share/hostap/hostapd.uc >>"$f"
+cat >>"$f" <<'UC'
+if (readfile('/tmp/ln6001-radio/country') != null)
+    die('Factory data unexpectedly accessible');
+let iface = {state: () => 'ENABLED'};
+for (let pair in [['front1',36,5180],['front2',37,6135]]) {
+    let cfg = {radio:{data:['country_code=JP'], channel:pair[1],
+               frequency:pair[2], channel_follow:true}, bss:[{ifname:pair[0]}]};
+    if (!ln6001_hold_ap(cfg, iface, pair[2], {up:false}))
+        die('The AP service cannot validate the live trial');
+    if (ln6001_hold_ap(cfg, iface, 5580, {up:false}))
+        die('Unexpected channel admitted');
+}
+print('PASS AP service access and channel checks\n');
+UC
+chmod 644 "$f"
+ujail -U network -G network -C /etc/capabilities/wpad.json -- /usr/bin/ucode "$f"

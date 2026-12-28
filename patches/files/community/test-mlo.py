@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Exercise the installed AP guard and trial with disposable peers, no network."""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+HP = ROOT / "package/network/services/hostapd/files/hostapd.uc"
+TRIAL = ROOT / "package/ln6001-community/files/usr/libexec/ln6001-mlo-trial"
+UCODE = ROOT / "staging_dir/hostpkg/bin/ucode"
+A, B = "02:00:00:00:00:01", "02:00:00:00:00:02"
+
+
+def ap_test(work):
+    src = HP.read_text()
+    start = src.index("function ln6001_hold_ap")
+    end = src.index("\n}", start) + 2
+    guard = src[start:end]
+    handler = src[src.index("apsta_state: {"):]
+    if not handler.index("if (ln6001_hold_ap(") < handler.index("iface.stop()"):
+        raise ValueError("unexpected AP transition order")
+    test = work / "ap.uc"
+    test.write_text(r"""
+let owner = '1234\n', board = 'linksys,ln6001\n';
+let cmd = '/bin/sh\x00/usr/libexec/ln6001-mlo-trial\x00';
+let absent = '';
+function readfile(path) {
+    switch (path) {
+    case '/var/run/ln6001-mlo-trial/owner': return owner;
+    case '/tmp/sysinfo/board_name': return board;
+    case '/proc/1234/cmdline': return cmd;
+    }
+}
+function access(path) {
+    return index(path, '/sys/class/net/br-lab/brif/') == 0 && index(path, absent) < 0;
+}
+""" + guard + r"""
+let total = 0;
+for (let pair in [['front1',36,5180],['front2',37,6135]]) {
+    let cfg = {bss:[{ifname:pair[0]}], radio:{data:['country_code=JP'],channel:''+pair[1], frequency:pair[2], channel_follow:true}};
+    let state = 'ENABLED';
+    let iface = {state: function(){return state;}};
+    function check(want, args, previous) {
+        total++;
+        let got = ln6001_hold_ap(cfg, iface, previous ?? pair[2], args ?? {up:false});
+        if (!!got != want) die('AP guard case ' + total);
+    }
+    absent = 'unrelated';
+    check(true);
+    check(true, {up:true, no_link:true});
+    check(false, {up:true});
+    check(false, {up:true, no_link:true, frequency:5580});
+    check(false, {up:false, frequency:5580});
+    check(false, null, 5580);
+    for (let phase in ['DISABLED','DFS','COUNTRY_UPDATE','ACS','UNINITIALIZED']) {
+        state = phase; check(false);
+    }
+    state = 'ENABLED';
+    absent = 'mlsta10'; check(false);
+    absent = pair[0]; check(false);
+    absent = 'unrelated';
+    cfg.radio.data = ['country_code=US']; check(false); cfg.radio.data = ['country_code=JP'];
+    board = 'other'; check(false); board = 'linksys,ln6001';
+    owner = null; check(false);
+    owner = '01234'; check(false);
+    owner = '5678'; check(false);
+    owner = '1234';
+    let saved = cmd;
+    cmd = '/usr/libexec/ln6001-mlo-trial-old\x00'; check(false); cmd = saved;
+    cfg.radio.channel_follow = false; check(false); cfg.radio.channel_follow = true;
+    cfg.radio.frequency = 5580; check(false); cfg.radio.frequency = pair[2];
+    cfg.radio.channel = 116; check(false); cfg.radio.channel = pair[1];
+    cfg.bss[0].ifname = 'other'; check(false); cfg.bss[0].ifname = pair[0];
+    push(cfg.bss, {ifname:'extra'}); check(false);
+}
+print('PASS ',total,' fixed-channel client AP cases\n');
+""")
+    subprocess.run([UCODE, test], check=True)
+
+
+def executable(path, body):
+    path.write_text("#!/bin/sh\nset -eu\n" + body)
+    path.chmod(0o700)
+
+
+def station_test(work):
+    # Redirect all device state to a private fixture before launching any shell.
+    script = work / "trial"
+    text = TRIAL.read_text()
+    for path in ("/var/run/ln6001-mlo-trial", "/tmp/ln6001-radio", "/tmp/sysinfo", "/proc/mounts", "/proc/uptime",
+                 "/sys/class/net", "/sys/kernel/debug"):
+        text = text.replace(path, str(work) + path)
+    text = text.replace("/usr/libexec/ln6001-mlo-trial", str(script))
+    (work / "var/run").mkdir(parents=True)
+    executable(work / "chgrp", 'test "$1" = network\n')
+    executable(script, text)
+    for member in ("mlsta10", "front1", "front2"):
+        (work / "sys/class/net/br-lab/brif" / member).mkdir(parents=True)
+    for name, value in (("tmp/sysinfo/board_name", "linksys,ln6001"),
+                        ("tmp/ln6001-radio/country", "JP"), ("proc/uptime", "100.0 0.0")):
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        (work / name).write_text(value + "\n")
+    dev = work / "sys/kernel/debug/ieee80211/wl0/netdev:mlsta10"
+    links = dev / "stations/peer"
+    for n in [0, 1]:
+        (links / f"link-{n}").mkdir(parents=True)
+    executable(work / "uci", r"""
+case "$3" in
+    prplmesh.config.enabled) if [ "$mode" = mesh ]; then echo 1; else echo 0; fi;;
+    network.mesh09.device) echo br-lab;;
+    wireless.default_radio1.mlo) echo 1;;
+    wireless.default_radio1.ifname) echo mlsta10;;
+    wireless.default_radio1.mode) echo sta;;
+    wireless.default_radio1.encryption) echo sae;;
+    wireless.front1.device) echo radio1;;
+    wireless.front2.device) echo radio2;;
+    wireless.front?.mode) echo ap;;
+    wireless.front?.network) echo mesh09;;
+    wireless.radio1.channel) if [ "$mode" = dfs ]; then echo 116; else echo 36; fi;;
+    wireless.radio2.channel) echo 37;;
+    wireless.radio?.htmode) echo EHT80;;
+    wireless.radio?.country) echo JP;;
+    *) exit 1;;
+esac
+""")
+    executable(work / "wpa_cli", r"""
+[ "$1" = -i ] && [ "$2" = mlsta10 ] || exit 1
+shift 2
+case "$1" in
+    -a) exec /bin/sleep 12;;
+    get) [ "$2" = freq_list ] && echo '5180 6135';;
+    status)
+        echo wpa_state=COMPLETED
+        if [ "$mode" = insecure ]; then echo key_mgmt=WPA-PSK; else echo key_mgmt=SAE; fi;;
+    scan) echo "$*" >>actions; echo OK;;
+    bss)
+        printf 'bssid=%s\nfreq=5180\nage=2\n' "$A"
+        age=1
+        case "$mode" in stale) age=42;; malformed) age=abc;; unknown) B=02:00:00:00:00:03;; esac
+        printf 'bssid=%s\nfreq=6135\nage=%s\n' "$B" "$age";;
+    roam|bss_flush) echo "$*" >>actions; echo OK;;
+    *) echo "unexpected $*" >>actions; exit 1;;
+esac
+""")
+    executable(work / "sleep", r"""
+n=$(($(cat tick)+1))
+echo "$n" >tick
+case "$n" in
+    1) ;;
+    2)
+        case "$mode" in
+            full) ;;
+            lost5) rm "$links/link-0/addr"; echo 0x2 >"$dev/active_links";;
+            partial) echo 0x1 >"$dev/active_links";;
+            *) rm "$links/link-1/addr"; echo 0x1 >"$dev/active_links";;
+        esac;;
+    3) if [ "$mode" = spontaneous ]; then echo "$B" >"$links/link-1/addr"; echo 0x3 >"$dev/active_links"; fi;;
+    4) if [ "$mode" != failed ]; then
+           echo "$A" >"$links/link-0/addr"; echo "$B" >"$links/link-1/addr"; echo 0x3 >"$dev/active_links"
+       fi;;
+    *) exit 1;;
+esac
+""")
+    modes = "full persistent mesh dfs insecure partial unknown malformed stale spontaneous lost5 lost6 failed".split()
+    scan = "scan freq=5180,6135"
+    for mode in modes:
+        (dev / "active_links").write_text("0x3\n")
+        (links / "link-0/addr").write_text(A + "\n")
+        (links / "link-1/addr").write_text(B + "\n")
+        (work / "proc/mounts").write_text("overlay / overlay rw\n" if mode == "persistent" else "tmpfs / tmpfs rw\n")
+        (work / "tick").write_text("0\n")
+        (work / "actions").write_text("")
+        env = dict(PATH=str(work) + ":/usr/bin:/bin", mode=mode, dev=str(dev), links=str(links), A=A, B=B)
+        proc = subprocess.run([script], env=env, cwd=work, text=True, capture_output=True, timeout=8)
+        actions = (work / "actions").read_text().splitlines()
+        expected = []
+        if mode in ("stale", "unknown", "malformed", "spontaneous"):
+            expected = [scan]
+        if mode in ("lost5", "lost6", "failed"):
+            expected = [scan, "roam " + (A if mode == "lost5" else B)]
+        rc = int(mode in ("persistent", "mesh", "dfs", "insecure", "failed"))
+        if proc.returncode != rc or actions != expected or (work / "var/run/ln6001-mlo-trial").exists():
+            raise RuntimeError((mode, proc.returncode, actions, proc.stdout, proc.stderr))
+    state = work / "var/run/ln6001-mlo-trial"
+    state.mkdir()
+    (state / "owner").write_text(str(os.getpid()))
+    env["LN6001_TRIAL_PID"] = str(os.getpid())
+    for iface, event, expected in [("other","DISCONNECTED",[]), ("mlsta10","CONNECTED",[]),
+                                  ("mlsta10","DISCONNECTED",["bss_flush 0"])]:
+        (work / "actions").write_text("")
+        subprocess.run([script, iface, event], env=env, check=True, cwd=work, timeout=3)
+        if (work / "actions").read_text().splitlines() != expected:
+            raise RuntimeError("unexpected cache operation")
+    print(f"PASS {len(modes)+3} backhaul recovery and cache cases")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="mlo-") as temp:
+        ap_test(Path(temp))
+        station_test(Path(temp))
+

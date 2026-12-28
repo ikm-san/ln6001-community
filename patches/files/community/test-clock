@@ -1,0 +1,81 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Exercise clock startup without changing the host clock or contacting NTP.
+set -eu
+cd "$(dirname "$0")/.."
+etc=package/ln6001-community/files/etc
+tmp="$(mktemp -d)"
+[ -n "$tmp" ] && [ -d "$tmp" ] || exit 1
+trap 'rm -rf "$tmp"' EXIT
+. "$etc/init.d/ln6001-clock"
+
+date() {
+    case "$1" in
+        +%s) echo "$current" ;;
+        -s) printf '%s\n' "$2" >> "$tmp/changes" ;;
+        *) return 1 ;;
+    esac
+}
+
+check_floor() {
+    current="$1"
+    : > "$tmp/changes"
+    ln6001_seed_clock "$tmp/os-release"
+    [ "$(cat "$tmp/changes")" = "$2" ]
+}
+
+check_floor 0 ''
+for input in '' 'OTHER="1797997635"' 'OPENWRT_BUILD_DATE="bad"' \
+    'OPENWRT_BUILD_DATE="-100"' 'OPENWRT_BUILD_DATE="0000000000"' \
+    'OPENWRT_BUILD_DATE="1797997635000"' 'OPENWRT_BUILD_DATE="1797997635x"'; do
+    echo "$input" > "$tmp/os-release"
+    check_floor 0 ''
+done
+echo 'OPENWRT_BUILD_DATE="1797997635"' > "$tmp/os-release"
+check_floor 0 @1797997635
+check_floor 1797997634 @1797997635
+check_floor 1797997635 ''
+check_floor 1797997636 ''
+echo 'OPENWRT_BUILD_DATE="1797997636"' >> "$tmp/os-release"
+check_floor 0 ''
+echo "Clock floor checks passed"
+
+# Replace service and filesystem paths in the isolated event fixture.
+sed -e 's|/etc/init.d/sysntpd|mock_ntpd|g' \
+    -e 's|/var/state/dnsmasqsec|"$tmp/synced"|g' \
+    -e 's|/var/run/ln6001-ntp-refresh|"$tmp/refreshed"|g' \
+    "$etc/hotplug.d/iface/90-ln6001-ntp" > "$tmp/hook"
+if grep -Eq '/etc/|/var/' "$tmp/hook"; then exit 1; fi
+
+mock_ntpd() {
+    case "$1" in
+        enabled) [ "$state" != disabled ] ;;
+        running) [ "$state" != stopped ] ;;
+        restart) echo restart >> "$tmp/calls"; [ "$state" != fail ] ;;
+        *) return 1 ;;
+    esac
+}
+event() (
+    export ACTION="$1" INTERFACE="$2"
+    state="$3"
+    . "$tmp/hook"
+)
+: > "$tmp/calls"
+event ifdown wan6 up
+event ifupdate wan6 up
+event ifup lan up
+event ifup wan up
+event ifup wan6 disabled
+event ifup wan6 stopped
+touch "$tmp/synced"
+event ifup wan6 up
+rm "$tmp/synced"
+[ ! -s "$tmp/calls" ] && [ ! -e "$tmp/refreshed" ] || exit 1
+event ifup wan6 fail
+[ ! -e "$tmp/refreshed" ]
+[ "$(wc -l < "$tmp/calls")" -eq 1 ]
+event ifup wan6 up
+event ifup wan6 up
+[ -d "$tmp/refreshed" ]
+[ "$(wc -l < "$tmp/calls")" -eq 2 ]
+echo "IPv6 NTP refresh checks passed"

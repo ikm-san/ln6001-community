@@ -1,0 +1,104 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+cd "$(dirname "$0")/.."
+case "$#:${1-}" in
+    0:) profile=community ;;
+    1:--development) profile=development ;;
+    *) echo "Usage: $0 [--development]" >&2; exit 2 ;;
+esac
+for path in .local/external.config files; do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        echo "Community builds require a clean tree without $path" >&2
+        exit 1
+    fi
+done
+./community/check-apks "$@"
+./community/test-region
+if [ -L feeds.conf ] || { [ -e feeds.conf ] && ! cmp -s community/feeds.conf feeds.conf; }; then
+    echo "Existing feeds.conf differs from the Community pins" >&2
+    exit 1
+fi
+cp community/feeds.conf feeds.conf
+while read -r _ feed url; do
+    if [ ! -e "feeds/$feed" ] && [ ! -L "feeds/$feed" ]; then
+        ./scripts/feeds update "$feed"
+    fi
+    test -d "feeds/$feed/.git" && test ! -L "feeds/$feed" || exit 1
+    pin="${url##*^}"
+    test "$(git -C "feeds/$feed" rev-parse HEAD)" = "$pin" || {
+        echo "Unexpected revision for $feed" >&2
+        exit 1
+    }
+done < feeds.conf
+# Each feed change goes directly against its pinned original.
+while read -r feed path; do
+    if ! git -C "feeds/$feed" apply --reverse --check -p2 --include="$path" ../../community/feeds.patch 2>/dev/null; then
+        git -C "feeds/$feed" apply --check -p2 --include="$path" ../../community/feeds.patch
+        git -C "feeds/$feed" apply -p2 --include="$path" ../../community/feeds.patch
+    fi
+done <<'END'
+luci modules/luci-mod-network/htdocs/luci-static/resources/view/network/wireless.js
+packages net/prplmesh/Makefile
+packages net/adblock/Makefile
+packages net/adblock/files/adblock.conf
+packages net/adblock/files/adblock.feeds
+END
+# Replace the existing platform patch directly. Refuse unrelated local edits.
+platform=net/prplmesh/patches/100-stock-platform.patch
+mesh=feeds/packages/$platform
+test -f "$mesh" && test ! -L "$mesh" || exit 1
+if ! cmp -s community/prplmesh.patch "$mesh"; then
+    git -C feeds/packages show "HEAD:$platform" | cmp - "$mesh"
+    cp community/prplmesh.patch "$mesh"
+fi
+python3 -B community/verify-feeds.py "$@"
+./scripts/feeds update -i
+./scripts/feeds install -a
+cat community/ln6001.config community/services.config > .config
+if [ "$profile" = community ]; then
+    cat community/suricata.config >> .config
+fi
+make defconfig
+if [ "$profile" = community ]; then
+    while IFS= read -r option; do
+        grep -Fxq "$option" .config || { echo "Missing $option" >&2; exit 1; }
+    done < community/suricata.config
+fi
+if grep -Eq '^CONFIG_PACKAGE_(suricata|suricata-ips|luci-app-suricata|luci-i18n-suricata-ja)=[ym]$' .config; then
+    echo "Unexpected Suricata source selection" >&2
+    exit 1
+fi
+while IFS= read -r option; do
+    case "$option" in
+        CONFIG_*=y) grep -Fxq "$option" .config || {
+            echo "Missing Community option $option" >&2
+            exit 1
+        } ;;
+    esac
+done < community/services.config
+for item in ln6001-community prplmesh luci-compat luci-lua-runtime ucode-mod-lua luci-i18n-base-ja uboot-envtools; do
+    grep -Fxq "CONFIG_PACKAGE_$item=y" .config || exit 1
+done
+
+# External modules can survive a kernel layout change in an incremental tree.
+# Compare both the kernel options and the overrides selected by packages.
+kdir=build_dir/target-aarch64_cortex-a53_musl/linux-qualcommbe_ipq95xx
+test ! -L build_dir && test ! -L "${kdir%/*}" && test ! -L "$kdir" || exit 1
+version=$(sed -n 's/^KERNEL_PATCHVER:=//p' target/linux/qualcommbe/Makefile)
+test -n "$version"
+scripts/package-metadata.pl kconfig tmp/.packageinfo .config "$version" > tmp/ln6001.override
+{
+    grep -E '^(# )?CONFIG_(KERNEL_|TARGET_|LINUX_)' .config
+    cat tmp/ln6001.override
+} | sha256sum > tmp/ln6001.kernel
+if [ -d "$kdir" ]; then
+    set -- "$kdir"/linux-[0-9]*/.config.override
+    if [ "$#" != 1 ] || ! cmp -s tmp/ln6001.override "$1" ||
+       ! cmp -s tmp/ln6001.kernel .local/ln6001.kernel; then
+        echo "Kernel inputs changed or unverified. Refreshing kernel and external modules."
+        make -j1 target/linux/clean
+        test ! -d "$kdir"
+    fi
+fi
+mv -fT tmp/ln6001.kernel .local/ln6001.kernel
