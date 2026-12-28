@@ -1,6 +1,6 @@
 # Building LN6001 Community Firmware 261228
 
-For installation, use the [stock firmware guide](release/INSTALL.md).
+For installation, use the [installation and update guide](release/INSTALL.md).
 See the [test results](QUALIFICATION.md) for coverage and limitations.
 Both profiles include transparent proxy support. The full profile includes
 Suricata IPS 0.2.3.
@@ -349,7 +349,7 @@ hardware test requirement.
 
 ### Installing the release
 
-Use the [factory image from stock firmware](release/INSTALL.md).
+Follow the [installation and update guide](release/INSTALL.md).
 Prepare [recovery access](release/ROLLBACK.md) before installation.
 
 ## Distribution

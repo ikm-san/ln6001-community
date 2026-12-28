@@ -3,14 +3,19 @@
 **Version 261228** is the first release of Community Firmware, an independent
 OpenWrt build for the Linksys Velop WRT Pro 7 (LN6001).
 
-## Install from stock firmware
+## Installation and updates
 
-Start with the original Linksys firmware. Use the file ending in
-`-factory.bin` from [Community Firmware 261228](https://github.com/ikm-san/ln6001-community/releases/tag/261228).
-In stock LuCI, clear **Keep settings** and leave **Force** off.
-This is a clean installation. Back up your settings and prepare for
-recovery before flashing. If the router is running anything other than
-stock firmware, stop here.
+Use **System → Backup / Flash Firmware** in LuCI.
+
+| Starting point | Image | Keep settings |
+| --- | --- | --- |
+| First installation from stock Linksys firmware | `-factory.bin` | Off |
+| Community Firmware 261228 to a later release | The new release’s `-sysupgrade.bin` | On |
+
+[Version 261228](https://github.com/ikm-san/ln6001-community/releases/tag/261228)
+is the first release, so it includes only the factory image.
+See [ln6001-lab](https://github.com/ikm-san/ln6001-lab) for downloads and
+instructions in Japanese and English.
 
 Read the [installation guide](community/release/INSTALL.md) and
 [recovery guide](community/release/ROLLBACK.md) first.

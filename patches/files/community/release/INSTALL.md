@@ -1,8 +1,10 @@
 # Installing LN6001 Community Firmware 261228
 
-**Only install from stock Linksys firmware on an LN6001.** These instructions
-use stock LuCI 1.2.0.15. If your model or starting firmware differs, stop.
-This installation clears the current settings.
+The following steps cover a first installation from stock Linksys firmware
+using LuCI 1.2.0.15. The factory image clears your settings.
+
+For future updates from Community Firmware 261228, see
+[Updating Community Firmware](#updating-community-firmware).
 
 ## Before flashing
 
@@ -45,3 +47,11 @@ counter, sign in locally and review LAN, DHCP, firewall and Wi-Fi settings.
 Confirm the factory region on all three radios. Leave channel restrictions
 and radar protection in place. If startup fails, follow the
 [recovery precautions](ROLLBACK.md).
+
+## Updating Community Firmware
+
+261228 is the first release. Starting with the next release, download
+the new version’s `-sysupgrade.bin` and verify its SHA-256 checksum.
+In LuCI, open **System → Backup / Flash Firmware**, select the file
+and leave **Keep settings** checked. Leave **Force** off.
+Confirm the update and wait for the router to restart.

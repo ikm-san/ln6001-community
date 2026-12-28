@@ -1,6 +1,4 @@
-# Historical migration tests
+# Migration test tools
 
-These developer tools were used for supervised testing with Linksys Community
-firmware. They are outside the installation procedure for Community Firmware
-261228. Use the [installation guide](../release/INSTALL.md) only when the
-router is running stock firmware.
+These utilities are for supervised development tests. For installation
+and updates, follow the [LuCI instructions](../release/INSTALL.md).
