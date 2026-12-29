@@ -17,7 +17,7 @@ release, select the new release’s `-sysupgrade.bin` and leave **Keep settings*
 
 See the [installation guide](INSTALL.md) and [recovery guide](ROLLBACK.md).
 
-## Bluetooth mesh pairing (experimental, LN6001-JP)
+## Bluetooth mesh pairing (LN6001-JP)
 
 1. Place a freshly installed or factory-reset satellite next to the main router in a private area. Leave both LAN4 ports and the satellite WAN port unplugged.
 2. Within five minutes of the satellite’s first boot, briefly press WPS **once on the main router only**. The satellite joins automatically. Wi-Fi pauses while the settings are applied.

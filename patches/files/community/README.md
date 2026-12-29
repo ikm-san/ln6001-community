@@ -85,7 +85,7 @@ dynamic DNS, multiple WANs, UPnP, IPsec and Tailscale. They also include
 WireGuard, OpenVPN, ZeroTier and network diagnostics. Configure only
 the services you use. Wi-Fi Segments can stage separate guest, IoT
 and work networks. Validate isolation with real clients on each network
-before relying on it. Two-node mesh is experimental and opt-in.
+before relying on it. Two-node mesh is opt-in.
 
 The image includes mwan3 and its LuCI controls. Startup is disabled by
 default so a single WAN can establish IPv6 and MAP-E. For multiple WANs,

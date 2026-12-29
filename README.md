@@ -15,9 +15,9 @@ To return to stock on LN6001-JP, use the [original Linksys 1.2.0.15 image](https
 in LuCI on 261230. This clears Community settings.
 
 Multi-WAN (mwan3) is installed and disabled by default. Check its startup
-setting after upgrading if you use multiple WANs. Two-node wireless mesh
-is experimental on LN6001-JP. A new satellite listens for five minutes on
-first boot. Briefly press WPS on the main router only. See the
+setting after upgrading if you use multiple WANs. On LN6001-JP, you can pair two routers
+over Bluetooth. A new satellite listens for five minutes on first boot.
+Briefly press WPS on the main router only. See the
 [pairing guide](patches/files/community/README.md#pairing-two-ln6001-routers).
 
 See [ln6001-lab](https://github.com/ikm-san/ln6001-lab) for downloads and
