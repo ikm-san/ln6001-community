@@ -1,6 +1,6 @@
 # LN6001 patch series
 
-The base is [OpenWrt dad8b7a101](https://github.com/openwrt/openwrt/commit/dad8b7a1014e362f79dc80c8f76438d6b224a28b).
+The base is [OpenWrt 30e256f721](https://github.com/openwrt/openwrt/commit/30e256f721a7e7ffed75de6f1e62d9d33ccde2f2).
 The repository retains the existing omission of upstream GitHub automation
 and editor settings. Its top-level README describes this workflow and
 `.gitignore` excludes the local build directory.
@@ -11,7 +11,7 @@ the upstream tree.
 
 | Operation | Purpose |
 | --- | --- |
-| `apply` | Edit the pinned source once per file. The six groups cover build rules, board setup, upgrades, drivers, Wi-Fi services and MAP-E. |
+| `apply` | Edit the pinned source once per file. The groups cover build rules, board setup, upgrades, drivers, Wi-Fi services, MAP-E and DHCP. |
 | `copy` | Place an intact patch where the kernel, wireless or feed build expects it. |
 | `replace` | Supply the complete replacement for one upstream PPE patch. |
 
@@ -27,9 +27,9 @@ Use five digits followed by a descriptive name. Keep filenames and
 
 | Range | Layer | Current patches |
 | --- | --- | --- |
-| 1xxxx | SDK and device support | 10010 build, 10020 board, 10030 images and upgrade |
+| 1xxxx | SDK and device support | 10010 build, 10020 board, 10030 images, 10040 Community A/B and stock recovery |
 | 2xxxx | Drivers and wireless stack | 20040 wireless packaging, 20327 Ethernet, 20400 ath12k, 20611 cfg80211, 20957 ath11k |
-| 3xxxx | Packages and feeds | 30010 feeds, 30020 prplMesh, 30050 Wi-Fi and hostapd, 30060 MAP-E |
+| 3xxxx | Packages and feeds | 30010 feeds, 30020 prplMesh, 30050 Wi-Fi and hostapd, 30060 MAP-E, 30070 DHCP probe recovery |
 
 For native patches, use the original number in the last four digits
 when available. Keep the exact destination filename in the series even
@@ -59,8 +59,8 @@ Checked 2026-12-28. The PR numbers in the filenames identify matching changes. E
 | Patch | Pull request | Scope |
 | --- | --- | --- |
 | [`10020-ln6001-board-PR25449.patch`](10020-ln6001-board-PR25449.patch) | [LN6001 #25449 qualcommbe: add Wi-Fi support for Linksys Velop WRT Pro 7 (LN6001/MBE70)](https://github.com/openwrt/openwrt/pull/25449) | Device tree, network setup and calibration |
-| [`10030-ln6001-images-and-upgrade-PR25449-PR28008.patch`](10030-ln6001-images-and-upgrade-PR25449-PR28008.patch) | [LN6001 #25449 qualcommbe: add Wi-Fi support for Linksys Velop WRT Pro 7 (LN6001/MBE70)](https://github.com/openwrt/openwrt/pull/25449) | Radio package selection |
-| [`10030-ln6001-images-and-upgrade-PR25449-PR28008.patch`](10030-ln6001-images-and-upgrade-PR25449-PR28008.patch) | [LN6001 #28008 qualcommbe: add factory image support for Linksys LN6001](https://github.com/openwrt/openwrt/pull/28008) | Factory image recipe only. Community A/B recovery is separate |
+| [`10030-ln6001-images-PR25449-PR28008.patch`](10030-ln6001-images-PR25449-PR28008.patch) | [LN6001 #25449 qualcommbe: add Wi-Fi support for Linksys Velop WRT Pro 7 (LN6001/MBE70)](https://github.com/openwrt/openwrt/pull/25449) | Radio package selection |
+| [`10030-ln6001-images-PR25449-PR28008.patch`](10030-ln6001-images-PR25449-PR28008.patch) | [LN6001 #28008 qualcommbe: add factory image support for Linksys LN6001](https://github.com/openwrt/openwrt/pull/28008) | Factory image recipe only. Community A/B recovery is separate |
 | [`20040-ln6001-wireless-drivers-PR25449.patch`](20040-ln6001-wireless-drivers-PR25449.patch) | [LN6001 #25449 qualcommbe: add Wi-Fi support for Linksys Velop WRT Pro 7 (LN6001/MBE70)](https://github.com/openwrt/openwrt/pull/25449) | LN6001 Wi-Fi package registration |
 | [`20400-mixed-ath12k-PR25449-PR27875.patch`](20400-mixed-ath12k-PR25449-PR27875.patch) | [LN6001 #25449 qualcommbe: add Wi-Fi support for Linksys Velop WRT Pro 7 (LN6001/MBE70)](https://github.com/openwrt/openwrt/pull/25449) | Platform MAC addresses for multiple radios |
 | [`20400-mixed-ath12k-PR25449-PR27875.patch`](20400-mixed-ath12k-PR25449-PR27875.patch) | [General #27875 mac80211: ath12k: fix 6 GHz TX power on vdev restart](https://github.com/openwrt/openwrt/pull/27875) | 6 GHz transmit power on restart |
@@ -79,7 +79,7 @@ that directory for repeated make commands. To regenerate, move the
 old generated directory aside first and preserve any local work.
 
 Run `./patches/prepare --check` to compare a temporary reconstruction
-with the 261228 reference, even when a build already exists. The fingerprints
+with the 261230 reference, even when a build already exists. The fingerprints
 cover relative paths, file contents, executable flags and symlink targets.
 The check does not download packages, compile or change an existing build.
 
@@ -90,3 +90,18 @@ per path. Add new files under `files/` and keep every native patch intact.
 Make persistent changes here, since edits inside the generated tree will
 not carry into a new build. Review the base fingerprint on an upstream
 rebase and record a new candidate fingerprint only after qualification.
+
+## Stock recovery in 261230
+
+[`10040-ln6001-community-ab-stock-recovery.patch`](10040-ln6001-community-ab-stock-recovery.patch) owns the boot and upgrade handlers and firmware validation. The image recipe in 10030 stays independent of Community recovery.
+
+On LN6001-JP, upload the original [Linksys 1.2.0.15 download](https://support.linksys.com/kb/article/6274-jp/)
+in LuCI under **System → Backup / Flash Firmware → Flash image**.
+Only a Community installation containing this change can accept the stock file.
+Save a backup first. **Restore stock** starts a clean installation on the
+inactive slot. Never restore a Community settings archive into stock.
+
+The image handler requires the exact download and matching radio partitions.
+The UI and translations use [30010-feeds.patch](30010-feeds.patch). These recovery
+changes are local to Community. To test from the prepared tree with a local
+official download, run `python3 -B community/test-upgrade.py --stock /path/to/FW_MBE70WRT_v1.2.0.15.img`.

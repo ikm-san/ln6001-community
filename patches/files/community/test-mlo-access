@@ -5,7 +5,7 @@ set -eu
 [ "$(cat /tmp/sysinfo/board_name)" = linksys,ln6001 ]
 [ "$(awk '$2=="/"{print $3}' /proc/mounts)" = tmpfs ]
 [ "$(cat /tmp/ln6001-radio/country)" = JP ]
-run=/var/run/ln6001-mlo-trial
+run=/var/run/ln6001-mlo
 [ -r "$run/owner" ]
 f="$(mktemp /var/run/ln6001-ap-test.XXXXXX)"
 trap 'rm -f "$f"' EXIT
@@ -14,12 +14,13 @@ sed -n '/^function ln6001_hold_ap/,/^}/p' /usr/share/hostap/hostapd.uc >>"$f"
 cat >>"$f" <<'UC'
 if (readfile('/tmp/ln6001-radio/country') != null)
     die('Factory data unexpectedly accessible');
-let iface = {state: () => 'ENABLED'};
 for (let pair in [['front1',36,5180],['front2',37,6135]]) {
+    let iface = {state: () => 'ENABLED', csa_in_progress: () => false,
+                 freq_running: () => ({frequency:pair[2]})};
     let cfg = {radio:{data:['country_code=JP'], channel:pair[1],
                frequency:pair[2], channel_follow:true}, bss:[{ifname:pair[0]}]};
     if (!ln6001_hold_ap(cfg, iface, pair[2], {up:false}))
-        die('The AP service cannot validate the live trial');
+        die('The AP service cannot validate the paired satellite');
     if (ln6001_hold_ap(cfg, iface, 5580, {up:false}))
         die('Unexpected channel admitted');
 }

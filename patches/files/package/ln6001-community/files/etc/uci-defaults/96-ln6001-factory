@@ -99,7 +99,11 @@ setup() {
     uci -q commit wireless
 }
 
-part="$(ln_devinfo)" && factory_fields < "$part" | setup && exit 0
+part="$(ln_devinfo)" && factory_fields < "$part" | setup && {
+    # Only the first clean boot may offer unattended satellite enrollment.
+    touch /tmp/ln6001-ble-fresh
+    exit 0
+}
 uci -q revert wireless
 if grep -q '^root::' /etc/shadow; then
     passwd -l root >/dev/null 2>&1

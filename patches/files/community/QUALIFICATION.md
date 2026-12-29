@@ -1,33 +1,31 @@
-# LN6001 Community Firmware 261228 test results
+# LN6001 OpenWrt Community Firmware 261230 checks
 
-## Installation and recovery
+## Installation and networking
 
-The factory image passed offline validation. The stock LuCI installation
-procedure was tested on Linksys 1.2.0.15 using an earlier development
-build. A clean stock installation and a return to stock have not been
-tested with the exact 261228 image. The 82 offline A/B checks do not
-establish automatic recovery after a power interruption.
+- Validate the factory and sysupgrade images against the same build and
+  the package list. Check that mwan3 and the LuCI app are installed and
+  that mwan3 stays off at startup.
+- For an update from 261228, use the sysupgrade image with **Keep settings**
+  selected. Compare the saved settings and confirm boot acknowledgement.
+- For Auto-IPoE, check the active connection after a restart. Test DNS and
+  separate IPv4 and IPv6 HTTPS connections from a client on the satellite.
+  The satellite WAN and both LAN4 ports must remain disconnected.
 
-Use the [stock installation guide](release/INSTALL.md) and read the
-[recovery precautions](release/ROLLBACK.md) first.
+## Coverage and limits
 
-## Connectivity
+The wireless tests cover two LN6001-JP units, 5 GHz and 6 GHz backhaul,
+three-band settings synchronization and recovery after a restart.
+Client association can survive an interruption in forwarding. A link
+transition or a controller restart can temporarily interrupt internet access.
 
-I tested the installed firmware on an OCN /64 line without prefix
-delegation. After a normal reboot the router acknowledged boot, cleared
-the counter and restored IPv4 and IPv6 without manual changes. Both
-HTTPS checks passed by 49.4 seconds. A wired client also passed both.
-The firewall matched all 63 assigned ranges for each of TCP, UDP and
-ICMP. This was a connectivity test, not a throughput measurement.
+On a clean satellite installation, a deliberately interrupted Bluetooth
+exchange succeeded on the second short WPS press on the main router.
+The satellite stayed on the same boot within the original five-minute window.
+Upgrading the controller retained the pairing and all three Wi-Fi profiles.
+The satellite client passed DHCP, DNS, IPv4 and IPv6 HTTPS and ping checks
+with the satellite WAN disconnected.
 
-On a delegated /56 line I compared the network updates with changes
-suppressed. They matched the existing working configuration. I did
-not install this release on that router.
-
-## Device checks
-
-All 402 installed package versions matched the manifest. SSH, LuCI,
-the two service pages and JP radio settings passed. Development tests
-covered a 5 GHz mesh profile transfer. Physical button pairing,
-sustained inspection throughput on independent wired endpoints and
-real radar recovery remain unverified.
+Independent wired throughput and live radar recovery remain unverified.
+The A/B checks use disposable storage for fault simulation. They cannot demonstrate recovery
+from every power interruption. For stock recovery, use the
+[specified Linksys image](release/ROLLBACK.md).

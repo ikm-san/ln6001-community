@@ -1,4 +1,4 @@
-# LN6001 Community Firmware 261228
+# LN6001 OpenWrt Community Firmware 261230
 
 For the first installation from stock Linksys firmware, select
 `-factory.bin` in LuCI and clear **Keep settings**. This clears the current

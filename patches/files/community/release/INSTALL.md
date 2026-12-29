@@ -1,18 +1,17 @@
-# Installing LN6001 Community Firmware 261228
+# Installing LN6001 OpenWrt Community Firmware 261230
 
 The following steps cover a first installation from stock Linksys firmware
 using LuCI 1.2.0.15. The factory image clears your settings.
 
-For future updates from Community Firmware 261228, see
+For updates from Community Firmware 261228, see
 [Updating Community Firmware](#updating-community-firmware).
 
 ## Before flashing
 
 1. Confirm the model and running version. Back up settings securely and
-   record the active slot. Read the [recovery guide](ROLLBACK.md). Stop
-   if you lack verified backups or serial recovery access.
+   record the active slot. Read the [recovery guide](ROLLBACK.md).
 2. Download the file ending in `-factory.bin` and `SHA256SUMS` from the
-   [261228 release](https://github.com/ikm-san/ln6001-community/releases/tag/261228).
+   same release.
    Compare the file's SHA-256 checksum with its entry. Stop on a mismatch.
 3. Have the factory administrator password ready. Disconnect WAN, connect
    a computer by Ethernet and keep the router on stable power.
@@ -45,13 +44,17 @@ leave the APs off.
 Before reconnecting WAN, confirm boot acknowledgement and a zero boot
 counter, sign in locally and review LAN, DHCP, firewall and Wi-Fi settings.
 Confirm the factory region on all three radios. Leave channel restrictions
-and radar protection in place. If startup fails, follow the
-[recovery precautions](ROLLBACK.md).
+and radar protection in place. If LuCI does not reopen after the restart, renew the wired connection
+and check the computer's default gateway. [Returning to stock](ROLLBACK.md)
+requires a working LuCI session. If the router cannot boot, get recovery
+help before attempting another installation.
 
 ## Updating Community Firmware
 
-261228 is the first release. Starting with the next release, download
+To update from Community 261228, download
 the new version’s `-sysupgrade.bin` and verify its SHA-256 checksum.
 In LuCI, open **System → Backup / Flash Firmware**, select the file
 and leave **Keep settings** checked. Leave **Force** off.
-Confirm the update and wait for the router to restart.
+Confirm the update and wait for the router to restart. Verify the saved
+settings and internet connection. If you use multiple WANs, review the
+mwan3 policies and **System → Startup**. The 261230 default is off.

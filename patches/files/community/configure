@@ -38,6 +38,8 @@ while read -r feed path; do
         git -C "feeds/$feed" apply -p2 --include="$path" ../../community/feeds.patch
     fi
 done <<'END'
+luci modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
+luci modules/luci-base/po/ja/base.po
 luci modules/luci-mod-network/htdocs/luci-static/resources/view/network/wireless.js
 packages net/prplmesh/Makefile
 packages net/adblock/Makefile

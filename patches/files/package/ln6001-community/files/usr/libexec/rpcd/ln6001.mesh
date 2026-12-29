@@ -1,0 +1,40 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+dir=/var/run/ln6001-mesh
+saved=/etc/ln6001-mesh
+failure() {
+    code=$(cat "$dir/error" 2>/dev/null)
+    case "$code" in timeout|unsupported|busy|overlap|failed|invalid|interrupt|wireless|port) ;; *) code=busy;; esac
+}
+case "$1:$2" in
+    list:) echo '{"status":{},"action":{"command":"string"}}';;
+    call:status)
+        if [ -f "$dir/status" ] && [ -s "$dir/owner" ] &&
+            kill -0 "$(cat "$dir/owner")" 2>/dev/null; then
+            cat "$dir/status"
+            exit 0
+        fi
+        role=off
+        state=idle
+        code=
+        if [ -f "$saved/active" ]; then
+            case "$(cat "$saved/active")" in controller) role=controller;; satellite) role=satellite;; esac
+            state=offline
+        elif [ -f "$dir/request" ]; then state=waiting; fi
+        if [ -f "$dir/error" ]; then state=error; failure; fi
+        printf '{"role":"%s","state":"%s","transport":"none","links":[],"peers":[],"sync":"idle","reason":"%s"}\n' "$role" "$state" "$code";;
+    call:action)
+        IFS= read -r input
+        command=$(jsonfilter -s "$input" -e '@.command' 2>/dev/null)
+        case "$command" in
+            pair|cancel|leave)
+                if /usr/sbin/ln6001-mesh "$command" >/dev/null 2>&1; then
+                    echo '{"ok":true}'
+                else
+                    failure
+                    printf '{"ok":false,"reason":"%s"}\n' "$code"
+                fi;;
+            *) echo '{"ok":false,"reason":"invalid"}';;
+        esac;;
+    *) exit 1;;
+esac

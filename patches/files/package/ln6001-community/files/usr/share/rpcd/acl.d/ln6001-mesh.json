@@ -1,0 +1,7 @@
+{
+    "ln6001-mesh": {
+        "description": "Check mesh status and manage pairing on the LN6001",
+        "read": { "ubus": { "ln6001.mesh": [ "status" ] } },
+        "write": { "ubus": { "ln6001.mesh": [ "action" ] } }
+    }
+}

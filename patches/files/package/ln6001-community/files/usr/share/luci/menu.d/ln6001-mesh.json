@@ -1,0 +1,8 @@
+{
+    "admin/status/ln6001-mesh": {
+        "title": "Mesh",
+        "order": 65,
+        "action": { "type": "view", "path": "status/ln6001-mesh" },
+        "depends": { "acl": [ "ln6001-mesh" ] }
+    }
+}

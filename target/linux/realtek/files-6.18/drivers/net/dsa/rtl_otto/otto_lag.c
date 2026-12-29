@@ -543,49 +543,35 @@ out:
 	return err;
 }
 
+/* The switch hashes known unicast by the L3 part of the mask if it is IP, else by the L2
+ * part. With an empty part all frames of that kind leave through the same member.
+ */
 static int otto_lag_93xx_set_distribution_algorithm(struct otto_dsa_priv *priv,
 						    int group, int algoidx, u32 algomsk)
 {
-	bool is_l3 = false;
 	u32 newmask = 0;
 
-	if (algomsk & TRUNK_DISTRIBUTION_ALGO_SIP_BIT) {
-		is_l3 = true;
+	if (algomsk & TRUNK_DISTRIBUTION_ALGO_SPA_BIT)
+		newmask |= TRUNK_DISTRIBUTION_ALGO_L2_SPA_BIT |
+			   TRUNK_DISTRIBUTION_ALGO_L3_SPA_BIT;
+	if (algomsk & TRUNK_DISTRIBUTION_ALGO_SMAC_BIT)
+		newmask |= TRUNK_DISTRIBUTION_ALGO_L2_SMAC_BIT |
+			   TRUNK_DISTRIBUTION_ALGO_L3_SMAC_BIT;
+	if (algomsk & TRUNK_DISTRIBUTION_ALGO_DMAC_BIT)
+		newmask |= TRUNK_DISTRIBUTION_ALGO_L2_DMAC_BIT |
+			   TRUNK_DISTRIBUTION_ALGO_L3_DMAC_BIT;
+	if (algomsk & TRUNK_DISTRIBUTION_ALGO_VLAN_BIT)
+		newmask |= TRUNK_DISTRIBUTION_ALGO_L2_VLAN_BIT |
+			   TRUNK_DISTRIBUTION_ALGO_L3_VLAN_BIT;
+
+	if (algomsk & TRUNK_DISTRIBUTION_ALGO_SIP_BIT)
 		newmask |= TRUNK_DISTRIBUTION_ALGO_L3_SIP_BIT;
-	}
-	if (algomsk & TRUNK_DISTRIBUTION_ALGO_DIP_BIT) {
-		is_l3 = true;
+	if (algomsk & TRUNK_DISTRIBUTION_ALGO_DIP_BIT)
 		newmask |= TRUNK_DISTRIBUTION_ALGO_L3_DIP_BIT;
-	}
-	if (algomsk & TRUNK_DISTRIBUTION_ALGO_SRC_L4PORT_BIT) {
-		is_l3 = true;
+	if (algomsk & TRUNK_DISTRIBUTION_ALGO_SRC_L4PORT_BIT)
 		newmask |= TRUNK_DISTRIBUTION_ALGO_L3_SRC_L4PORT_BIT;
-	}
-
-	if (algomsk & TRUNK_DISTRIBUTION_ALGO_DST_L4PORT_BIT) {
-		is_l3 = true;
+	if (algomsk & TRUNK_DISTRIBUTION_ALGO_DST_L4PORT_BIT)
 		newmask |= TRUNK_DISTRIBUTION_ALGO_L3_DST_L4PORT_BIT;
-	}
-
-	if (is_l3) {
-		if (algomsk & TRUNK_DISTRIBUTION_ALGO_SPA_BIT)
-			newmask |= TRUNK_DISTRIBUTION_ALGO_L3_SPA_BIT;
-		if (algomsk & TRUNK_DISTRIBUTION_ALGO_SMAC_BIT)
-			newmask |= TRUNK_DISTRIBUTION_ALGO_L3_SMAC_BIT;
-		if (algomsk & TRUNK_DISTRIBUTION_ALGO_DMAC_BIT)
-			newmask |= TRUNK_DISTRIBUTION_ALGO_L3_DMAC_BIT;
-		if (algomsk & TRUNK_DISTRIBUTION_ALGO_VLAN_BIT)
-			newmask |= TRUNK_DISTRIBUTION_ALGO_L3_VLAN_BIT;
-	} else {
-		if (algomsk & TRUNK_DISTRIBUTION_ALGO_SPA_BIT)
-			newmask |= TRUNK_DISTRIBUTION_ALGO_L2_SPA_BIT;
-		if (algomsk & TRUNK_DISTRIBUTION_ALGO_SMAC_BIT)
-			newmask |= TRUNK_DISTRIBUTION_ALGO_L2_SMAC_BIT;
-		if (algomsk & TRUNK_DISTRIBUTION_ALGO_DMAC_BIT)
-			newmask |= TRUNK_DISTRIBUTION_ALGO_L2_DMAC_BIT;
-		if (algomsk & TRUNK_DISTRIBUTION_ALGO_VLAN_BIT)
-			newmask |= TRUNK_DISTRIBUTION_ALGO_L2_VLAN_BIT;
-	}
 
 	regmap_write(priv->map, priv->lag->trk_hash_ctrl + (algoidx << 2), newmask);
 
@@ -625,6 +611,7 @@ static int otto_lag_83xx_setup_algomask(struct otto_dsa_priv *priv, int group,
 }
 
 static int otto_lag_93xx_set_group2ports(struct otto_dsa_priv *priv, int group,
+					 u64 members,
 					 struct netdev_lag_upper_info *info)
 {
 	DECLARE_BITMAP(ports, ARRAY_SIZE(priv->ports));
@@ -641,8 +628,7 @@ static int otto_lag_93xx_set_group2ports(struct otto_dsa_priv *priv, int group,
 	__otto_table_read(tbl, group, &data);
 
 	bitmap_clear(ports, 0, ARRAY_SIZE(priv->ports));
-	bitmap_from_arr64(ports, &priv->lags_port_members[group],
-			  ARRAY_SIZE(priv->ports));
+	bitmap_from_arr64(ports, &members, ARRAY_SIZE(priv->ports));
 
 	priv->lag->fill_data(data, &e);
 
@@ -734,20 +720,20 @@ static int otto_lag_93xx_set_port_members(struct otto_dsa_priv *priv, int group,
 	size_t port;
 	int ret;
 
+	/* apply global group and port settings */
+	ret = otto_lag_93xx_set_group2ports(priv, group, members, info);
+	if (ret)
+		return ret;
+
 	/* calculate modifications of the LAG group */
 	old_members = priv->lags_port_members[group];
 	priv->lags_port_members[group] = members;
 
-	affected = old_members | priv->lags_port_members[group];
+	affected = old_members | members;
 
 	bitmap_from_arr64(affected_members, &affected, ARRAY_SIZE(priv->ports));
 
-	valid_group = __sw_hweight64(priv->lags_port_members[group]);
-
-	/* apply global group and port settings */
-	ret = otto_lag_93xx_set_group2ports(priv, group, info);
-	if (ret)
-		return ret;
+	valid_group = __sw_hweight64(members);
 
 	for_each_set_bit(port, affected_members, ARRAY_SIZE(priv->ports)) {
 		bool valid = priv->lags_port_members[group] & BIT_ULL(port);

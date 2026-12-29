@@ -1,0 +1,237 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Dedicated LAN4. Keep the physical port out of every client bridge. Only
+# the authenticated tunnel can become a bridge port, and only one at a time.
+port=lan4
+wire_server=
+wired=0
+probes=0
+wire_addresses() {
+    if [ "$role" = controller ]; then
+        outer=169.254.240.5
+        other=169.254.240.6
+        inner=169.254.240.9
+        remote=169.254.240.10
+    else
+        outer=169.254.240.6
+        other=169.254.240.5
+        inner=169.254.240.10
+        remote=169.254.240.9
+    fi
+}
+wire_config() {
+    wg genkey >private
+    wg pubkey <private | tr -d '\n' >public
+    [ "$(wc -c <public)" = 44 ]
+    q del_list 'network.@device[0].ports=lan4'
+    q batch >/dev/null <<EOF
+set network.lnwiredev=device
+set network.lnwiredev.name=$port
+set network.lnwiredev.mtu=1660
+set network.lnwiredev.ipv6=0
+set network.lnwire=interface
+set network.lnwire.device=$port
+set network.lnwire.proto=static
+set network.lnwire.ipaddr=$outer
+set network.lnwire.netmask=255.255.255.252
+set network.lnwire.delegate=0
+set firewall.lnwire=zone
+set firewall.lnwire.name=lnwire
+add_list firewall.lnwire.network=lnwire
+set firewall.lnwire.input=REJECT
+set firewall.lnwire.forward=REJECT
+set firewall.lnwire.output=ACCEPT
+set firewall.lnhandshake=rule
+set firewall.lnhandshake.src=lnwire
+set firewall.lnhandshake.src_ip=$other
+set firewall.lnhandshake.dest_ip=$outer
+set firewall.lnhandshake.proto=udp
+set firewall.lnhandshake.dest_port=49762
+set firewall.lnhandshake.target=ACCEPT
+EOF
+}
+wired_cmd() { ip netns exec lnmesh "$@"; }
+wire_drop() {
+    if [ -n "$wire_server" ]; then
+        kill "$wire_server" 2>/dev/null || :
+        wait "$wire_server" 2>/dev/null || :
+        wire_server=
+    fi
+    if [ -f owns-wire ]; then
+        ip link del mesh-eth 2>/dev/null || :
+        ip link del lnwg 2>/dev/null || :
+        ip -n lnmesh link del lnwg 2>/dev/null || :
+        ip netns del lnmesh 2>/dev/null || :
+        rm -f owns-wire
+    fi
+    wired=0
+    probes=0
+}
+wire_open() {
+    [ ! -e /sys/class/net/mesh-eth ] && [ ! -e /sys/class/net/lnwg ] &&
+        [ ! -e /var/run/netns/lnmesh ] || return 1
+    [ -s private ] && [ "$(wc -c <peer)" = 44 ] || return 1
+    ip netns add lnmesh || return 1
+    : >owns-wire
+    # Only the WireGuard socket belongs to the router namespace. Its
+    # decrypted side and the VXLAN socket live together in a dedicated
+    # namespace with no routing to any LAN or WAN.
+    ip link add lnwg type wireguard &&
+    wg set lnwg listen-port 49762 private-key private peer "$(cat peer)" \
+        allowed-ips "$remote/32" endpoint "$other:49762" &&
+    ip link set lnwg netns lnmesh &&
+    ip -n lnmesh link set lo up &&
+    ip -n lnmesh address add "$inner/30" dev lnwg &&
+    ip -n lnmesh link set lnwg mtu 1560 up &&
+    ip -n lnmesh link add mesh-eth type vxlan id 1632 dev lnwg local "$inner" \
+        remote "$remote" dstport 49763 nolearning &&
+    ip -n lnmesh link set mesh-eth mtu 1500 &&
+    ip -n lnmesh link set mesh-eth netns 1 &&
+    echo 1 >/proc/sys/net/ipv6/conf/mesh-eth/disable_ipv6
+}
+wire_test() {
+    [ -s "$saved/active" ] &&
+    [ ! -e "/sys/class/net/$port/master" ] &&
+    [ "$(cat "/sys/class/net/$port/carrier" 2>/dev/null)" = 1 ] &&
+    [ "$(get network.lnwire.device)" = "$port" ] &&
+    [ "$(get network.lnwire.ipaddr)" = "$outer" ] &&
+    [ "$(cat "/sys/class/net/$port/mtu")" -ge 1640 ] &&
+    ip -4 route get "$other" | grep -Fq " dev $port " &&
+    nft list chain inet fw4 forward_lnwire | grep -q reject
+}
+wire_poll() {
+    if ! wire_test; then
+        [ ! -e owns-wire ] || wire_drop
+        return 0
+    fi
+    if [ ! -e owns-wire ] && ! wire_open; then wire_drop; return 0; fi
+    # Validate both peer identity and the full encapsulated MTU. Carrier,
+    # ARP, or an unrelated router on LAN4 cannot select this path.
+    if ! wired_cmd ping -I lnwg -c 1 -s 1532 -W 1 "$remote" >/dev/null 2>&1; then
+        probes=0
+        wired=0
+        return 0
+    fi
+    if [ "$probes" = 0 ]; then probes=1; return 0; fi
+    wired=1
+    if [ "$role" = controller ] &&
+        { [ -z "$wire_server" ] || ! kill -0 "$wire_server" 2>/dev/null; }; then
+        ip netns exec lnmesh "$tool" serve wired <secret &
+        wire_server=$!
+    fi
+}
+wire_status() {
+    local mac
+    transport=ethernet
+    links=
+    peers=
+    mac=$(ip neigh show to "$other" dev "$port" | awk '$2=="lladdr" {print $3;exit}')
+    if echo "$mac" | grep -Eq '^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$'; then
+        peers="{\"address\":\"$mac\",\"signal\":null}"
+    fi
+}
+transfer_profile() {
+    if [ "$wired" = 1 ]; then wired_cmd "$tool" "$1" wired <secret; else "$tool" "$1" <secret; fi
+}
+# Use a stable LAN port on the controller. Exchanging ports directly on
+# br-lan restarts RSTP learning on every cutover. The private switch below
+# has exactly one uplink and one client-facing port, never two uplinks.
+lan_port() {
+    local d
+    if [ ! -e owns-port ]; then
+        for d in br-uplink mesh-lan mesh-in; do [ ! -e "/sys/class/net/$d" ] || return 1; done
+        ip link add br-uplink type bridge mcast_snooping 0 || return 1
+        : >owns-port
+        ip link add mesh-lan type veth peer name mesh-in || return 1
+        for d in br-uplink mesh-lan mesh-in; do echo 1 >"/proc/sys/net/ipv6/conf/$d/disable_ipv6" || return 1; done
+        ip link set br-uplink up && ip link set mesh-in master br-uplink &&
+            ip link set mesh-in up && ip link set mesh-lan up || return 1
+    fi
+    [ -d /sys/class/net/br-lan/brif/mesh-lan ] || ip link set mesh-lan master br-lan
+}
+# A rejoined four-address link can pass unicast but lose client ARP,
+# DHCP and IPv6 discovery. Carry whole client frames to the pinned peer.
+# Keep the transport socket and addresses out of the router namespace.
+radio_drop() {
+    [ -e owns-radio ] || return 0
+    echo 0 >owns-radio
+    if [ -e /sys/class/net/mesh-wifi ]; then
+        ip link set mesh-wifi nomaster 2>/dev/null || :
+        ip link set mesh-wifi down 2>/dev/null || :
+        ip link del mesh-wifi 2>/dev/null || :
+    fi
+    if [ -e /var/run/netns/lnradio ]; then
+        ip -n lnradio link del lnframe 2>/dev/null || :
+        ip netns del lnradio 2>/dev/null || :
+    fi
+    [ ! -e /sys/class/net/mesh-wifi ] && [ ! -e /var/run/netns/lnradio ] || return 1
+    rm -f owns-radio
+}
+radio_path() {
+    local here=169.254.240.13 there=169.254.240.14 dev index
+    if [ "$role" = satellite ]; then here=169.254.240.14; there=169.254.240.13; fi
+    [ "$mac" = "$(cat "$saved/mld")" ] &&
+        [ "$(cat /sys/class/net/br-mesh/address)" = "$(get wireless.lnback.macaddr)" ] || return 1
+    # A WDS peer port is created again on each association. Allow room for
+    # the outer headers on the private ports only, never on a client AP.
+    for dev in /sys/class/net/br-mesh/brif/* /sys/class/net/br-mesh; do
+        dev=${dev##*/}
+        case "$dev" in mlap10|mlap10.sta[0-9]*|mlsta10|br-mesh) ;; *) return 1;; esac
+        [ "$(cat "/sys/class/net/$dev/mtu")" = 1560 ] || ip link set "$dev" mtu 1560 || return 1
+    done
+    index=$(cat /sys/class/net/br-mesh/ifindex) || return 1
+    if [ -e owns-radio ]; then
+        if [ "$(cat owns-radio)" = "$index" ] && [ -e /sys/class/net/mesh-wifi ] &&
+            ip -n lnradio link show dev lnframe >/dev/null 2>&1; then return 0; fi
+        radio_drop || return 1
+    fi
+    [ ! -e /sys/class/net/mesh-wifi ] && [ ! -e /sys/class/net/lnframe ] &&
+        [ ! -e /var/run/netns/lnradio ] || return 1
+    ip netns add lnradio || return 1
+    echo "$index" >owns-radio
+    ip link add link br-mesh name lnframe netns lnradio type vlan id 1632 &&
+    ip -n lnradio link set lo up &&
+    ip -n lnradio addr add "$here/30" dev lnframe &&
+    ip -n lnradio link set lnframe mtu 1560 up &&
+    ip -n lnradio neigh replace "$there" lladdr "$mac" nud permanent dev lnframe &&
+    ip -n lnradio link add mesh-wifi type vxlan id 1632 dev lnframe local "$here" \
+        remote "$there" dstport 49764 nolearning &&
+    ip -n lnradio link set mesh-wifi mtu 1500 &&
+    ip -n lnradio link set mesh-wifi netns 1 &&
+    echo 1 >/proc/sys/net/ipv6/conf/mesh-wifi/disable_ipv6
+}
+set_path() {
+    local bridge=br-leaf
+    if [ "$role" = controller ]; then
+        lan_port || return 1
+        bridge=br-uplink
+    fi
+    local target=mesh-wifi old=mesh-eth
+    if [ "$wired" = 1 ]; then target=mesh-eth; old=mesh-wifi; fi
+    if [ -e "/sys/class/net/$bridge/brif/$old" ]; then
+        ip link set dev "$old" nomaster || return 1
+        ip link set dev "$old" down || return 1
+    fi
+    [ ! -e "/sys/class/net/$bridge/brif/$old" ] || return 1
+    if [ "$target" = mesh-wifi ]; then
+        if [ -z "$links" ]; then
+            radio_drop || return 1
+            return 0
+        fi
+        radio_path || return 1
+    fi
+    if [ ! -e "/sys/class/net/$bridge/brif/$target" ]; then
+        [ ! -e "/sys/class/net/$target/master" ] || return 1
+        ip link set dev "$target" master "$bridge" || return 1
+        ip link set dev "$target" up || return 1
+    fi
+}
+drop_paths() {
+    wire_drop
+    if [ -f owns-port ]; then
+        ip link del mesh-lan 2>/dev/null || :
+        ip link del br-uplink 2>/dev/null || :
+        rm -f owns-port
+    fi
+    radio_drop
+}

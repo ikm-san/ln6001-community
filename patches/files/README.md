@@ -1,6 +1,6 @@
 # LN6001 Community Firmware
 
-**Version 261228** is the first release of Community Firmware, an independent
+**Version 261230** is an independent
 OpenWrt build for the Linksys Velop WRT Pro 7 (LN6001).
 
 ## Installation and updates
@@ -12,8 +12,9 @@ Use **System → Backup / Flash Firmware** in LuCI.
 | First installation from stock Linksys firmware | `-factory.bin` | Off |
 | Community Firmware 261228 to a later release | The new release’s `-sysupgrade.bin` | On |
 
-[Version 261228](https://github.com/ikm-san/ln6001-community/releases/tag/261228)
-is the first release, so it includes only the factory image.
+To return to stock on LN6001-JP, use the [original Linksys 1.2.0.15 image](https://support.linksys.com/kb/article/6274-jp/)
+in LuCI on 261230. This clears Community settings.
+
 See [ln6001-lab](https://github.com/ikm-san/ln6001-lab) for downloads and
 instructions in Japanese and English.
 
@@ -21,7 +22,7 @@ Read the [installation guide](community/release/INSTALL.md) and
 [recovery guide](community/release/ROLLBACK.md) first.
 See the [release notes](community/release/RELEASE-NOTES.md) for features and limitations.
 
-## Build version 261228
+## Build version 261230
 
 Use a clean Linux checkout with the OpenWrt prerequisites, Python 3.11+
 and curl. Run these commands from the project root.

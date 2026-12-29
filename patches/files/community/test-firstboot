@@ -50,6 +50,7 @@ done
 cp /etc/config/wireless /tmp/orig
 printf 'default_ssid=Lab Test\r\0default_passphrase=Wifi_Test!2026\r\0admin1_passphrase=Local_Test!2026\r\0' > /tmp/ok
 for kind in missing duplicate invalid unverified saved delayed valid;do
+ rm -f /tmp/ln6001-ble-fresh
  cp /target/etc/shadow /etc/shadow
  cp /tmp/orig /etc/config/wireless
  cp /tmp/ok /tmp/mock
@@ -68,6 +69,7 @@ for kind in missing duplicate invalid unverified saved delayed valid;do
  *) grep -q '^root:\$6\$' /etc/shadow;;
  esac
  if [ "$kind" = valid ] || [ "$kind" = delayed ];then
+  test -f /tmp/ln6001-ble-fresh
   test "$(grep -c "option disabled '0'" /etc/config/wireless)" = 3
   test "$(grep -c "option key 'Wifi_Test!2026'" /etc/config/wireless)" = 3
   test "$(grep -c "option ssid 'Lab Test'" /etc/config/wireless)" = 3
@@ -78,6 +80,7 @@ for kind in missing duplicate invalid unverified saved delayed valid;do
   test "$(stat -c %a /etc/config/wireless)" = 600
   python3 -Wignore -c 'import crypt; h=open("/etc/shadow").readline().split(":")[1];assert crypt.crypt("Local_Test!2026",h)==h'
  else
+  test ! -e /tmp/ln6001-ble-fresh
   cmp /etc/config/wireless /tmp/orig
  fi
  echo "PASS $kind"

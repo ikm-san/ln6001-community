@@ -1,0 +1,437 @@
+diff --git a/target/linux/qualcommbe/ipq95xx/base-files/etc/init.d/bootcount b/target/linux/qualcommbe/ipq95xx/base-files/etc/init.d/bootcount
+index 4bc002c..f6ea611 100755
+--- a/target/linux/qualcommbe/ipq95xx/base-files/etc/init.d/bootcount
++++ b/target/linux/qualcommbe/ipq95xx/base-files/etc/init.d/bootcount
+@@ -29,9 +29,37 @@ ln6001_reset_bootcount() {
+ 	[ "$(hexdump -v -n 12 -e '12/1 "%02x"' "$device")" = 110811200000000011081120 ]
+ }
+ 
++ln6001_management_ready() {
++	local up running
++	[ -x /www/cgi-bin/luci ] || return 1
++	up="$(ubus -t 2 call network.interface.lan status | jsonfilter -e '@.up')" || return 1
++	[ "$up" = true ] || return 1
++	running="$(ubus -t 2 call service list '{"name":"uhttpd"}' |
++		jsonfilter -e '@.uhttpd.instances[*].running')" || return 1
++	echo "$running" | grep -qx true
++}
++
+ boot() {
++[ ! -e /etc/.ln6001-migration/settings.tgz ] || return 1
+ 	[ "$(board_name)" = 'linksys,ln6001' ] || return 0
++	local attempt=0
+ 	. /lib/upgrade/ln6001.sh
++	# RAM boots must never confirm a flash slot.
++	case "$(awk '$2 == "/" {print $3}' /proc/mounts)" in
++		tmpfs|rootfs|ramfs) return 0 ;;
++		overlay|squashfs) ;;
++		*) return 1 ;;
++	esac
++	if [ -e /lib/preinit/81_ln6001_region ]; then
++		while ! ln6001_management_ready; do
++			attempt=$((attempt + 1))
++			if [ "$attempt" -ge 15 ]; then
++				logger -t bootcount "Local management unavailable, boot unconfirmed"
++				return 1
++			fi
++			sleep 2
++		done
++	fi
+ 	ln6001_active_slot >/dev/null || return 1
+ 	ln6001_reset_bootcount /dev/mmcblk0p22
+ }
+diff --git a/target/linux/qualcommbe/ipq95xx/base-files/lib/upgrade/ln6001.sh b/target/linux/qualcommbe/ipq95xx/base-files/lib/upgrade/ln6001.sh
+--- a/target/linux/qualcommbe/ipq95xx/base-files/lib/upgrade/ln6001.sh
++++ b/target/linux/qualcommbe/ipq95xx/base-files/lib/upgrade/ln6001.sh
+@@ -36,22 +36,35 @@ ln6001_bootconfig_primaryboot() {
+ 	printf '%s\n' "$value"
+ }
+ 
++# Kernel and rootfs must name the same OS. A separate radio selector is
++# accepted only when both records agree and both firmware copies match.
++ln6001_wifi_mirrored() {
++	[ "$(hexdump -v -n 4 -e '4/1 "%02x"' /dev/mmcblk0p26)" = 68737173 ] &&
++		cmp -s /dev/mmcblk0p26 /dev/mmcblk0p27
++}
++
+ ln6001_bootconfig_slot() {
+ 	local hlos rootfs wififw
+ 
+ 	hlos="$(ln6001_bootconfig_primaryboot "$1" '0:HLOS')" || return 1
+ 	rootfs="$(ln6001_bootconfig_primaryboot "$1" rootfs)" || return 1
+ 	wififw="$(ln6001_bootconfig_primaryboot "$1" '0:WIFIFW')" || return 1
+-	[ "$hlos" = "$rootfs" ] && [ "$hlos" = "$wififw" ] || return 1
++	[ "$hlos" = "$rootfs" ] || return 1
++	[ "$hlos" = "$wififw" ] || [ "${2:-}" = os-only ] || return 1
+ 	printf '%s\n' "$hlos"
+ }
+ 
+ ln6001_bootconfig_pair_slot() {
+-	local first second
++	local first second wifi
+ 
+-	first="$(ln6001_bootconfig_slot "$1")" || return 1
+-	second="$(ln6001_bootconfig_slot "$2")" || return 1
++	first="$(ln6001_bootconfig_slot "$1" os-only)" || return 1
++	second="$(ln6001_bootconfig_slot "$2" os-only)" || return 1
+ 	[ "$first" = "$second" ] || return 1
++	wifi="$(ln6001_bootconfig_primaryboot "$1" '0:WIFIFW')" || return 1
++	[ "$wifi" = "$(ln6001_bootconfig_primaryboot "$2" '0:WIFIFW')" ] || return 1
++	if [ "$wifi" != "$first" ]; then
++		[ "${3:-}" = mirrored ] && ln6001_wifi_mirrored || return 1
++	fi
+ 	printf '%s\n' "$first"
+ }
+ 
+@@ -134,14 +147,12 @@ ln6001_bootenv_slot() {
+ }
+ 
+ ln6001_selected_slot() {
+-	local bootconfig bootenv
++	local bootenv
+ 
+ 	ln6001_check_layout || return 1
+-	bootconfig="$(ln6001_bootconfig_pair_slot \
+-		/dev/mmcblk0p3 /dev/mmcblk0p4)" || return 1
+ 	bootenv="$(ln6001_bootenv_slot)" || return 1
+-	[ "$bootconfig" = "$bootenv" ] || return 1
+-	printf '%s\n' "$bootconfig"
++	ln6001_check_bootconfig_pair /dev/mmcblk0p3 /dev/mmcblk0p4 "$bootenv" || return 1
++	printf '%s\n' "$bootenv"
+ }
+ 
+ ln6001_active_slot() {
+@@ -179,7 +190,7 @@ ln6001_upgrade_slot() {
+ }
+ 
+ ln6001_check_image_contents() {
+-	local image="$1" dir="$2" members expected control kernel_size root_size
++	local image="$1" dir="$2" members expected control kernel_size root_size fit_len used
+ 
+ 	members="$(tar -tf "$image" 2>/dev/null)" || return 1
+ 	expected="$(printf '%s\n' \
+@@ -198,8 +209,19 @@ ln6001_check_image_contents() {
+ 	[ "$kernel_size" -gt 0 ] && [ "$kernel_size" -le 8388608 ] || return 1
+ 	# The archive and extracted root both occupy tmpfs during sysupgrade.
+ 	[ "$root_size" -gt 0 ] && [ "$root_size" -le 134217728 ] || return 1
++	[ $((root_size % 65536)) -eq 0 ] || return 1
+ 	[ "$(hexdump -v -n 4 -e '4/1 "%02x"' "$dir/kernel")" = d00dfeed ] || return 1
+ 	[ "$(hexdump -v -n 4 -e '4/1 "%02x"' "$dir/root")" = 68737173 ] || return 1
++
++	# Check the big-endian FIT length and the little-endian SquashFS
++	# bytes_used before touching either partition. Allow final root padding.
++	fit_len="$(hexdump -v -s 4 -n 4 -e '4/1 "%02x"' "$dir/kernel")" || return 1
++	[ "${#fit_len}" -eq 8 ] && [ "$kernel_size" -ge 40 ] &&
++		[ "$((0x$fit_len))" -eq "$kernel_size" ] || return 1
++	[ "$(hexdump -v -s 44 -n 4 -e '1/4 "%u"' "$dir/root")" = 0 ] || return 1
++	used="$(hexdump -v -s 40 -n 4 -e '1/4 "%u"' "$dir/root")" || return 1
++	[ "$used" -ge 96 ] && [ "$used" -le "$root_size" ] || return 1
++	[ "$(((used + 65535) / 65536 * 65536))" -eq "$root_size" ]
+ }
+ 
+ ln6001_check_image() {
+@@ -216,7 +238,7 @@ ln6001_check_image() {
+ ln6001_bootconfig_age() {
+ 	local age
+ 
+-	ln6001_bootconfig_slot "$1" >/dev/null || return 1
++	ln6001_bootconfig_slot "$1" os-only >/dev/null || return 1
+ 	age="$(hexdump -v -s 4 -n 4 -e '1/4 "%u"' "$1")" || return 1
+ 	case "$age" in
+ 		''|*[!0-9]*) return 1 ;;
+@@ -266,7 +288,7 @@ ln6001_prepare_bootconfig() {
+ 		*) return 1 ;;
+ 	esac
+ 	[ "$age" -ge 1 ] && [ "$age" -le 4294967294 ] || return 1
+-	ln6001_bootconfig_slot "$file" >/dev/null || return 1
++	ln6001_bootconfig_slot "$file" os-only >/dev/null || return 1
+ 	for name in '0:HLOS' rootfs '0:WIFIFW'; do
+ 		offset="$(ln6001_bootconfig_offset "$file" "$name")" || return 1
+ 		ln6001_write_le32 "$file" "$offset" "$slot" || return 1
+@@ -279,7 +301,7 @@ ln6001_prepare_bootconfig() {
+ ln6001_check_bootconfig_pair() {
+ 	local dir rc=1 a b age_a age_b count_a count_b
+ 
+-	[ "$(ln6001_bootconfig_pair_slot "$1" "$2")" = "$3" ] || return 1
++	[ "$(ln6001_bootconfig_pair_slot "$1" "$2" mirrored)" = "$3" ] || return 1
+ 	count_a="$(hexdump -v -s 8 -n 4 -e '1/4 "%u"' "$1")" || return 1
+ 	count_b="$(hexdump -v -s 8 -n 4 -e '1/4 "%u"' "$2")" || return 1
+ 	[ "$count_a" = 8 ] && [ "$count_b" = 8 ] || return 1
+@@ -304,12 +326,34 @@ ln6001_check_bootconfig_pair() {
+ 	return "$rc"
+ }
+ 
+-ln6001_preflight() {
+-	local slot
++# Only this exact official LN6001-JP image has the FIT offsets below.
++# Recheck in stage 2 before extracting. Never execute the vendor script.
++ln6001_stock_image() {
++	[ "$(wc -c < "$1")" = 55143584 ] &&
++	[ "$(sha256sum "$1" | cut -d ' ' -f1)" = 06b16778253d724e8c299ac0db854b603279bf96ce78fe4c5434605c0b574a92 ]
++}
++
++ln6001_stock_ready() {
++	[ "$(cat /tmp/ln6001-radio/country 2>/dev/null)" = JP ] &&
++	[ "$(sha256sum /dev/mmcblk0p26 | cut -d ' ' -f1)" = 5a2bdde1e2f81d02b3206d0443b4935597343e8f6805f5e9be3487a4164ec2a6 ]
++}
+ 
+-	slot="$(ln6001_upgrade_slot)" || return 1
+-	ln6001_check_bootconfig_pair /dev/mmcblk0p3 /dev/mmcblk0p4 "$slot" || return 1
+-	cmp -s /dev/mmcblk0p26 /dev/mmcblk0p27 || return 1
++ln6001_extract_stock() {
++	local image="$1" dir="$2"
++
++	tail -c +14851429 "$image" | head -c 3588608 > "$dir/kernel" || return 1
++	tail -c +18440277 "$image" | head -c 36702208 > "$dir/root" || return 1
++	[ "$(sha256sum "$dir/kernel" | cut -d ' ' -f1)" = d9ae26ae32ae717d6856aaa8ddae96dee011f366a344590c8f1156fb9ce8a8ad ] &&
++	[ "$(sha256sum "$dir/root" | cut -d ' ' -f1)" = 383396d74f4416f6022e96d6ce9b5e9936abd5722a67b4f002ff57ee657ced83 ]
++}
++
++ln6001_preflight() {
++	ln6001_upgrade_slot >/dev/null || return 1
++	ln6001_wifi_mirrored || return 1
++	if ln6001_stock_image "$1"; then
++		ln6001_stock_ready
++		return $?
++	fi
+ 	ln6001_check_image "$1"
+ }
+ 
+@@ -332,6 +376,9 @@ ln6001_write_overlay() {
+ 	dd if=/dev/zero of="$root" bs=512 seek="$blocks" count=8 \
+ 		conv=notrunc 2>/dev/null || return 1
+ 	sync
++	[ "$(dd if="$root" bs=512 skip="$blocks" count=8 2>/dev/null |
++		sha256sum)" = "$(dd if=/dev/zero bs=512 count=8 2>/dev/null |
++		sha256sum)" ] || return 1
+ 	[ -n "$backup" ] || return 0
+ 	[ -f "$backup" ] || return 1
+ 	size="$(wc -c < "$backup")" || return 1
+@@ -366,15 +413,28 @@ ln6001_cleanup_upgrade() {
+ 	rmdir "$dir"
+ }
+ 
+-ln6001_stage_inactive_slot() {
+-	local image="$1" dir="$2" kernel_dev="$3" root_dev="$4"
+-	local slot="$5" backup="$6" age0 age1 age root_size
++# fstools recognizes only a flagless gzip header at the aligned root boundary.
++# Check the complete stream before touching the inactive volume.
++ln6001_check_backup() {
++	local backup="$1" size names
++	[ -n "$backup" ] || return 0
++	[ -f "$backup" ] && [ -r "$backup" ] || return 1
++	size="$(wc -c < "$backup")" || return 1
++	[ "$size" -gt 0 ] && [ $(($2 + size)) -le 134217728 ] || return 1
++	[ "$(hexdump -v -n4 -e '4/1 "%02x"' "$backup")" = 1f8b0800 ] &&
++		gzip -t "$backup" 2>/dev/null &&
++		names="$(tar -tzf "$backup" 2>/dev/null)" &&
++		[ -n "$names" ]
++}
++
++ln6001_prepare_switch() {
++	local dir="$1" slot="$2" age0 age1 age
+ 
+-	ln6001_check_image_contents "$image" "$dir" || return 1
+ 	dd if=/dev/mmcblk0p3 of="$dir/old0" bs=512 count=1 2>/dev/null || return 1
+ 	dd if=/dev/mmcblk0p4 of="$dir/old1" bs=512 count=1 2>/dev/null || return 1
+ 	[ "$(wc -c < "$dir/old0")" -eq 512 ] || return 1
+ 	[ "$(wc -c < "$dir/old1")" -eq 512 ] || return 1
++	ln6001_check_bootconfig_pair "$dir/old0" "$dir/old1" "$((1 - slot))" || return 1
+ 	age0="$(ln6001_bootconfig_age "$dir/old0")" || return 1
+ 	age1="$(ln6001_bootconfig_age "$dir/old1")" || return 1
+ 	age="$age0"
+@@ -384,21 +444,73 @@ ln6001_stage_inactive_slot() {
+ 	cp "$dir/old1" "$dir/new1" || return 1
+ 	ln6001_prepare_bootconfig "$dir/new0" "$slot" "$age" || return 1
+ 	ln6001_prepare_bootconfig "$dir/new1" "$slot" "$age" || return 1
++}
+ 
+-	root_size="$(wc -c < "$dir/root")" || return 1
+-	ln6001_write_verified "$dir/root" "$root_dev" || return 1
+-	ln6001_write_overlay "$root_dev" "$root_size" "$backup" || return 1
+-	ln6001_write_verified "$dir/kernel" "$kernel_dev" || return 1
++ln6001_check_switch() {
++	local dir="$1" slot="$2"
+ 
+ 	dd if=/dev/mmcblk0p3 of="$dir/check0" bs=512 count=1 2>/dev/null || ln6001_commit_failure
+ 	dd if=/dev/mmcblk0p4 of="$dir/check1" bs=512 count=1 2>/dev/null || ln6001_commit_failure
+ 	cmp -s "$dir/old0" "$dir/check0" &&
+-		cmp -s "$dir/old1" "$dir/check1" || ln6001_commit_failure
++		cmp -s "$dir/old1" "$dir/check1" &&
++	[ "$(ln6001_bootenv_slot)" = "$((1 - slot))" ] &&
++	ln6001_wifi_mirrored || ln6001_commit_failure
++}
++
++ln6001_commit_switch() {
++	local dir="$1" target="$2"
++
++	ln6001_write_sector_verified "$dir/new0" /dev/mmcblk0p3 \
++		"$dir/readback" || ln6001_commit_failure
++	ln6001_write_sector_verified "$dir/new1" /dev/mmcblk0p4 \
++		"$dir/readback" || ln6001_commit_failure
++	[ "$(ln6001_bootconfig_pair_slot /dev/mmcblk0p3 /dev/mmcblk0p4)" = \
++		"$target" ] || ln6001_commit_failure
++	fw_setenv boot_part "$((target + 1))" || ln6001_commit_failure
++	[ "$(ln6001_bootenv_slot)" = "$target" ] || ln6001_commit_failure
++}
++
++ln6001_stage_inactive_slot() {
++	local image="$1" dir="$2" kernel_dev="$3" root_dev="$4"
++	local slot="$5" backup="$6" root_size
++
++	local stock=0
++
++	if ln6001_stock_image "$image"; then
++		[ -z "$backup" ] && ln6001_stock_ready || return 1
++		ln6001_extract_stock "$image" "$dir" || return 1
++		stock=1
++	else
++		ln6001_check_image_contents "$image" "$dir" || return 1
++		root_size="$(wc -c < "$dir/root")" || return 1
++		ln6001_check_backup "$backup" "$root_size" || return 1
++	fi
++	ln6001_prepare_switch "$dir" "$slot" || return 1
++
++	# Revalidate the snapshots before writing any payload. In particular,
++	# never stage into a slot that has become active since preflight.
++	[ "$(ln6001_upgrade_slot)" = "$((1 - slot))" ] || return 1
++	ln6001_wifi_mirrored || return 1
++	if [ "$stock" = 1 ]; then
++		# Keep the vendor overlay initialization marker and erase stale settings.
++		dd if=/dev/zero of="$root_dev" bs=1048576 count=500 conv=notrunc 2>/dev/null || return 1
++		dd if=/dev/zero of="$kernel_dev" bs=1048576 count=8 conv=notrunc 2>/dev/null || return 1
++	fi
++	ln6001_write_verified "$dir/root" "$root_dev" || return 1
++	if [ "$stock" = 0 ]; then
++		ln6001_write_overlay "$root_dev" "$root_size" "$backup" || return 1
++	fi
++	ln6001_write_verified "$dir/kernel" "$kernel_dev" || return 1
++
++	ln6001_check_switch "$dir" "$slot"
+ }
+ 
+ ln6001_commit_failure() {
+-	echo "LN6001 selector state uncertain; staying in RAM for serial recovery" >&2
+-	exit 1
++	# upgraded reboots when its child exits, even after a nonzero exit.
++	# Do not advance to reboot with a partially committed selector pair.
++	echo "LN6001 boot selectors uncertain. Upgrade halted. Serial recovery required." >&2
++	sync
++	while :; do sleep 3600; done
+ }
+ 
+ ln6001_do_upgrade() {
+@@ -418,13 +530,41 @@ ln6001_do_upgrade() {
+ 		return 1
+ 	fi
+ 
+-	ln6001_write_sector_verified "$dir/new0" /dev/mmcblk0p3 \
+-		"$dir/readback" || ln6001_commit_failure
+-	ln6001_write_sector_verified "$dir/new1" /dev/mmcblk0p4 \
+-		"$dir/readback" || ln6001_commit_failure
+-	[ "$(ln6001_bootconfig_pair_slot /dev/mmcblk0p3 /dev/mmcblk0p4)" = \
+-		"$target" ] || ln6001_commit_failure
+-	fw_setenv boot_part "$((target + 1))" || ln6001_commit_failure
+-	[ "$(ln6001_bootenv_slot)" = "$target" ] || ln6001_commit_failure
++	ln6001_commit_switch "$dir" "$target"
++	ln6001_cleanup_upgrade "$dir"
++}
++
++# Use only from supervised rescue RAM. Supply the slot number and trusted
++# whole-partition digests taken while that system was offline, before upgrade.
++ln6001_rollback() {
++	local slot kernel root dir record
++
++	[ "$#" = 3 ] && ln6001_rambooted || return 1
++	case "$1" in
++		1) slot=0; kernel=/dev/mmcblk0p28; root=/dev/mmcblk0p29 ;;
++		2) slot=1; kernel=/dev/mmcblk0p30; root=/dev/mmcblk0p31 ;;
++		*) return 1 ;;
++	esac
++	[ "$(ln6001_upgrade_slot)" = "$((1 - slot))" ] || return 1
++	ln6001_wifi_mirrored || return 1
++	! grep -q 'mmcblk0' /proc/mounts || return 1
++	record="$(hexdump -v -n12 -e '12/1 "%02x"' /dev/mmcblk0p22)" || return 1
++	case "$record" in
++		110811200000000011081120|110811200100000012081120) ;;
++		*) return 1 ;;
++	esac
++	[ "$(hexdump -v -n4 -e '4/1 "%02x"' "$kernel")" = d00dfeed ] &&
++		[ "$(hexdump -v -n4 -e '4/1 "%02x"' "$root")" = 68737173 ] || return 1
++	[ "$(sha256sum "$kernel")" = "$2  $kernel" ] &&
++		[ "$(sha256sum "$root")" = "$3  $root" ] || return 1
++	dir="$(mktemp -d /tmp/ln6001-revert.XXXXXX)" || return 1
++	if ! ln6001_prepare_switch "$dir" "$slot" ||
++	   [ "$(ln6001_upgrade_slot)" != "$((1 - slot))" ] ||
++	   [ "$(hexdump -v -n12 -e '12/1 "%02x"' /dev/mmcblk0p22)" != "$record" ]; then
++		ln6001_cleanup_upgrade "$dir"
++		return 1
++	fi
++	ln6001_check_switch "$dir" "$slot"
++	ln6001_commit_switch "$dir" "$slot"
+ 	ln6001_cleanup_upgrade "$dir"
+ }
+diff --git a/target/linux/qualcommbe/ipq95xx/base-files/lib/upgrade/platform.sh b/target/linux/qualcommbe/ipq95xx/base-files/lib/upgrade/platform.sh
+--- a/target/linux/qualcommbe/ipq95xx/base-files/lib/upgrade/platform.sh
++++ b/target/linux/qualcommbe/ipq95xx/base-files/lib/upgrade/platform.sh
+@@ -45,7 +45,7 @@ platform_check_image() {
+ 	linksys,ln6001)
+ 		ln6001_preflight "$1" || {
+ 			echo "LN6001 A/B preflight failed" >&2
+-			return 1
++			return 74
+ 		}
+ 		return 0
+ 		;;
+@@ -91,7 +91,7 @@ platform_do_upgrade() {
+ 		nand_do_upgrade "$1"
+ 		;;
+ 	linksys,ln6001)
+-		ln6001_do_upgrade "$1" || return 1
++		ln6001_do_upgrade "$1" || exit 1
+ 		;;
+ 	*)
+ 		default_do_upgrade "$1"
+diff --git a/package/base-files/files/usr/libexec/validate_firmware_image b/package/base-files/files/usr/libexec/validate_firmware_image
+--- a/package/base-files/files/usr/libexec/validate_firmware_image
++++ b/package/base-files/files/usr/libexec/validate_firmware_image
+@@ -39,19 +39,31 @@ err_to_bool() {
+ 	[ "$1" -ne 0 ] && echo 0 || echo 1
+ }
+ 
+-fwtool_check_signature "$1" >&2
+-FWTOOL_SIGNATURE=$?
+-[ "$FWTOOL_SIGNATURE" -ne 0 ] && notify_firmware_invalid
++stock=0
++# An exact vendor image is authenticated by its pinned digest, not fwtool.
++if [ "$(board_name)" = linksys,ln6001 ] && type ln6001_stock_image >/dev/null 2>&1 && ln6001_stock_image "$1"; then
++	notify_firmware_no_backup
++	FORCEABLE=0
++	stock=1
++else
++	fwtool_check_signature "$1" >&2
++	FWTOOL_SIGNATURE=$?
++	[ "$FWTOOL_SIGNATURE" -ne 0 ] && notify_firmware_invalid
+ 
+-fwtool_check_image "$1" >&2
+-FWTOOL_DEVICE_MATCH=$?
+-[ "$FWTOOL_DEVICE_MATCH" -ne 0 ] && notify_firmware_invalid
++	fwtool_check_image "$1" >&2
++	FWTOOL_DEVICE_MATCH=$?
++	[ "$FWTOOL_DEVICE_MATCH" -ne 0 ] && notify_firmware_invalid
++fi
+ 
+ json_set_namespace validate_firmware_image old_ns
+ json_init
+ 	json_add_object "tests"
+-		json_add_boolean fwtool_signature "$(err_to_bool $FWTOOL_SIGNATURE)"
+-		json_add_boolean fwtool_device_match "$(err_to_bool $FWTOOL_DEVICE_MATCH)"
++		if [ "$stock" = 1 ]; then
++			json_add_boolean ln6001_stock 1
++		else
++			json_add_boolean fwtool_signature "$(err_to_bool $FWTOOL_SIGNATURE)"
++			json_add_boolean fwtool_device_match "$(err_to_bool $FWTOOL_DEVICE_MATCH)"
++		fi
+ 
+ 		# Call platform_check_image() here so it can add its test
+ 		# results and still mark image properly.

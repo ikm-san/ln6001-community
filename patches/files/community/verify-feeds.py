@@ -11,7 +11,9 @@ import sys
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 FEEDS = {
-    "luci": ("modules/luci-mod-network/htdocs/luci-static/resources/view/network/wireless.js",),
+    "luci": ("modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js",
+             "modules/luci-base/po/ja/base.po",
+             "modules/luci-mod-network/htdocs/luci-static/resources/view/network/wireless.js",),
     "packages": ("net/prplmesh/Makefile", "net/adblock/Makefile", "net/adblock/files/adblock.conf",
                  "net/adblock/files/adblock.feeds"),
 }

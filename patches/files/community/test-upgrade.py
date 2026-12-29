@@ -56,7 +56,7 @@ def check(condition, name):
         raise RuntimeError(name)
 
 
-def exercise(d, shell, image):
+def exercise(d, shell, image, stock):
     def part(n):
         return d / f"p{n}"
 
@@ -267,12 +267,35 @@ dd() {
                 data = tf.extractfile("sysupgrade-linksys_ln6001/" + name).read()
                 check(part(n).read_bytes()[:len(data)] == data, name)
         check(part(3).read_bytes() == part(4).read_bytes() == record(1, 1, 9), "candidate selector")
+    if stock:
+        fixture(slot=1)
+        (d / "stock").symlink_to(stock.resolve(strict=True))
+        run("ln6001_stock_image stock", readonly=True)
+        run("ln6001_preflight stock", 1, readonly=True)  # no region or stock Wi-Fi
+        # The fixture has synthetic Wi-Fi partitions. Keep the real image checks.
+        ready = "ln6001_stock_ready() { return 0; }\n"
+        run(ready + "ln6001_do_upgrade stock", 1, backup="settings", readonly=True)
+        altered = bytearray(stock.read_bytes())
+        altered[-1] ^= 1
+        (d / "altered").write_bytes(altered)
+        run(ready + "ln6001_do_upgrade altered", 1, readonly=True)
+        before = snapshot()
+        run(ready + "ln6001_do_upgrade stock")
+        after = snapshot()
+        for k in ("p22", "p26", "p27", "p30", "p31"):
+            check(before[k] == after[k], k)
+        check(part(3).read_bytes() == part(4).read_bytes() == record(0, 0, 9), "stock selector")
+        check((d / "env").read_text().strip() == "1", "stock environment")
+        with part(29).open("rb") as rootfs:
+            rootfs.seek(36700160)
+            check(rootfs.read(4) == bytes.fromhex("deadc0de"), "stock overlay marker")
     print(f"PASS {count} A/B checks on disposable files")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path)
+    parser.add_argument("--stock", type=Path, help="Original LN6001-JP 1.2.0.15 download")
     parser.add_argument("--qemu-root", type=Path)
     args = parser.parse_args()
     shell = ["/bin/sh"]
@@ -280,4 +303,4 @@ if __name__ == "__main__":
         r = args.qemu_root.resolve(strict=True)
         shell = ["qemu-aarch64", "-L", str(r), str(r / "bin/busybox"), "ash"]
     with tempfile.TemporaryDirectory(prefix="ln6001-check-") as tmp:
-        exercise(Path(tmp), shell, args.image)
+        exercise(Path(tmp), shell, args.image, args.stock)

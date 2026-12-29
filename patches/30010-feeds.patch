@@ -69,3 +69,92 @@
  	"winspy": {
  		"url": "https://raw.githubusercontent.com/crazy-max/WindowsSpyBlocker/master/data/hosts/spy.txt",
  		"rule": "feed 0.0.0.0 2",
+--- a/luci/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
++++ b/luci/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
+@@ -232,22 +232,27 @@ return view.extend({
+ 				    skip_orig : [ E('input', { type: 'checkbox' }), true, '-u' ],
+ 				    backup_pkgs : [ E('input', { type: 'checkbox' }), true, '-k' ],
+ 				    },
++				    is_stock = res[1].tests?.ln6001_stock,
+ 				    is_valid = res[1].valid,
+ 				    is_forceable = res[1].forceable,
+ 				    allow_backup = res[1].allow_backup,
+ 				    is_too_big = (storage_size > 0 && res[0].size > storage_size),
+ 				    body = [];
+ 
+-				body.push(E('p', _("The flash image was uploaded. Below is the checksum and file size listed, compare them with the original file to ensure data integrity. <br /> Click 'Continue' below to start the flash procedure.")));
+-				body.push(E('ul', {}, [
++				if (is_stock)
++					body.push(E('p', {}, _('Restoring Linksys firmware 1.2.0.15 clears all Community settings. The router will restart with factory defaults.')));
++				else
++					body.push(E('p', _("The flash image was uploaded. Below is the checksum and file size listed, compare them with the original file to ensure data integrity. <br /> Click 'Continue' below to start the flash procedure.")));
++				body.push(E('ul', { 'style': 'overflow-wrap:anywhere' }, [
+ 					res[0].size ? E('li', {}, '%s: %1024.2mB'.format(_('Size'), res[0].size)) : '',
+ 					res[0].checksum ? E('li', {}, '%s: %s'.format(_('MD5'), res[0].checksum)) : '',
+ 					res[0].sha256sum ? E('li', {}, '%s: %s'.format(_('SHA256'), res[0].sha256sum)) : ''
+ 				]));
+ 
+-				body.push(E('p', {}, E('label', { 'class': 'btn' }, [
+-					opts.keep[0], ' ', _('Keep settings and retain the current configuration')
+-				])));
++				if (!is_stock)
++					body.push(E('p', {}, E('label', { 'class': 'btn' }, [
++						opts.keep[0], ' ', _('Keep settings and retain the current configuration')
++					])));
+ 
+ 				if (!is_valid || is_too_big)
+ 					body.push(E('hr'));
+@@ -265,7 +270,9 @@ return view.extend({
+ 						_('The uploaded image file does not contain a supported format. Make sure that you choose the generic image format for your platform.')
+ 					]));
+ 
+-				if (!allow_backup) {
++				if (is_stock) {
++					opts.keep[0].disabled = true;
++				} else if (!allow_backup) {
+ 					body.push(E('p', { 'class': 'alert-message' }, [
+ 						_('The uploaded firmware does not allow keeping current configuration.')
+ 					]));
+@@ -287,7 +294,7 @@ return view.extend({
+ 				const cntbtn = E('button', {
+ 					'class': 'btn cbi-button-action important',
+ 					'click': ui.createHandlerFn(this, 'handleSysupgradeConfirm', btn, opts),
+-				}, [ _('Continue') ]);
++				}, [ is_stock ? _('Restore stock') : _('Continue') ]);
+ 
+ 				if (res[2].code != 0) {
+ 					body.push(E('p', { 'class': 'alert-message danger' }, E('label', {}, [
+@@ -297,6 +304,9 @@ return view.extend({
+ 					])));
+ 				};
+ 
++				if ((!is_valid || is_too_big || res[2].code != 0) && !is_forceable)
++					cntbtn.disabled = true;
++
+ 				if ((!is_valid || is_too_big || res[2].code != 0) && is_forceable) {
+ 					body.push(E('p', {}, E('label', { 'class': 'btn alert-message danger' }, [
+ 						opts.force[0], ' ', _('Force upgrade'),
+@@ -326,7 +336,7 @@ return view.extend({
+ 
+ 				});
+ 
+-				ui.showModal(_('Flash image?'), body);
++				ui.showModal(is_stock ? _('Restore Linksys firmware?') : _('Flash image?'), body);
+ 			}, this, ev.target))
+ 			.catch(function(e) { ui.addNotification(null, E('p', e.message)) })
+ 			.finally(L.bind(function(btn) {
+--- a/luci/modules/luci-base/po/ja/base.po
++++ b/luci/modules/luci-base/po/ja/base.po
+@@ -16498,3 +16498,12 @@ msgstr ""
+ #: modules/luci-mod-network/htdocs/luci-static/resources/view/network/switch-vlan.js:926
+ msgid "… and %d more."
+ msgstr ""
++
++msgid "Restore Linksys firmware?"
++msgstr "Linksys 純正ファームウェアに戻しますか？"
++
++msgid "Restoring Linksys firmware 1.2.0.15 clears all Community settings. The router will restart with factory defaults."
++msgstr "Linksys 純正ファームウェア 1.2.0.15 に戻すと、Community の設定はすべて消去されます。ルーターは工場出荷時の設定で再起動します。"
++
++msgid "Restore stock"
++msgstr "純正に戻す"

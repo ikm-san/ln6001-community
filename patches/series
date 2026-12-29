@@ -4,7 +4,9 @@ apply 10010-build.patch
 apply 10020-ln6001-board-PR25449.patch
 # LN6001 #25449 qualcommbe: add Wi-Fi support for Linksys Velop WRT Pro 7 (LN6001/MBE70)
 # LN6001 #28008 qualcommbe: add factory image support for Linksys LN6001
-apply 10030-ln6001-images-and-upgrade-PR25449-PR28008.patch
+apply 10030-ln6001-images-PR25449-PR28008.patch
+# Community only: A/B boot acknowledgement, validation and return to stock
+apply 10040-ln6001-community-ab-stock-recovery.patch
 # 2xxxx Drivers and wireless stack
 # LN6001 #25449 qualcommbe: add Wi-Fi support for Linksys Velop WRT Pro 7 (LN6001/MBE70)
 apply 20040-ln6001-wireless-drivers-PR25449.patch
@@ -21,3 +23,4 @@ copy 30010-feeds.patch community/feeds.patch
 copy 30020-prplmesh.patch community/prplmesh.patch
 apply 30050-wifi-and-hostapd.patch
 apply 30060-map-e.patch
+apply 30070-general-dnsmasq-retry-interrupted-probe.patch

@@ -113,6 +113,22 @@ static void otto_dsa_port_set_host_flood(struct dsa_switch *ds, int port, bool u
 	otto_l2_port_sync_uc_lm(priv, port);
 }
 
+static void otto_dsa_static_move_setup(struct otto_dsa_priv *priv)
+{
+	/* Forward static FDB moves on standalone ports and trunks
+	 * until they join a bridge.
+	 */
+	for (int i = 0; i <= priv->r->cpu_port; i++)
+		otto_l2_port_action_set(priv, priv->l2->port_static_mv_act, i,
+					OTTO_L2_ACTION_FORWARD);
+
+	if (priv->l2->trk_static_mv_act) {
+		for (int i = 0; i < priv->lag->num_lag_ids; i++)
+			otto_l2_port_action_set(priv, priv->l2->trk_static_mv_act, i,
+						OTTO_L2_ACTION_FORWARD);
+	}
+}
+
 static int otto_dsa_83xx_setup(struct dsa_switch *ds)
 {
 	struct otto_dsa_priv *priv = ds->priv;
@@ -138,12 +154,7 @@ static int otto_dsa_83xx_setup(struct dsa_switch *ds)
 	}
 	priv->iso->set(priv, priv->r->cpu_port, BIT_ULL(priv->r->cpu_port));
 
-	/* For standalone ports, forward packets even if a static fdb
-	 * entry for the source address exists on another port.
-	 */
-	for (int i = 0; i <= priv->r->cpu_port; i++)
-		otto_l2_port_action_set(priv, priv->l2->port_static_mv_act, i,
-					OTTO_L2_ACTION_FORWARD);
+	otto_dsa_static_move_setup(priv);
 
 	priv->iso->print_matrix(priv);
 	otto_stats_init(priv);
@@ -206,6 +217,9 @@ static int otto_dsa_93xx_setup(struct dsa_switch *ds)
 		}
 	}
 	priv->iso->set(priv, priv->r->cpu_port, BIT_ULL(priv->r->cpu_port));
+
+	otto_dsa_static_move_setup(priv);
+
 	priv->iso->print_matrix(priv);
 
 	otto_stats_init(priv);
@@ -347,7 +361,7 @@ static int otto_dsa_port_bridge_join(struct dsa_switch *ds, int port, struct dsa
 {
 	struct net_device *brport = dsa_port_to_bridge_port(dsa_to_port(ds, port));
 	struct otto_dsa_priv *priv = ds->priv;
-	int proto, err;
+	int proto, group, err;
 
 	pr_debug("%s %x: %d", __func__, (u32)priv, port);
 
@@ -390,6 +404,10 @@ static int otto_dsa_port_bridge_join(struct dsa_switch *ds, int port, struct dsa
 	/* The bridge moves a static entry unless it is sticky: let it see the frame */
 	otto_l2_port_action_set(priv, priv->l2->port_static_mv_act, port,
 				OTTO_L2_ACTION_TRAP2CPU);
+	group = otto_lag_find_group_from_port(priv, port);
+	if (priv->l2->trk_static_mv_act && group >= 0)
+		otto_l2_port_action_set(priv, priv->l2->trk_static_mv_act, group,
+					OTTO_L2_ACTION_TRAP2CPU);
 
 	otto_l2_port_sync_uc_lm(priv, port);
 
@@ -405,6 +423,7 @@ static int otto_dsa_port_bridge_join(struct dsa_switch *ds, int port, struct dsa
 static void otto_dsa_port_bridge_leave(struct dsa_switch *ds, int port, struct dsa_bridge bridge)
 {
 	struct otto_dsa_priv *priv = ds->priv;
+	int group;
 
 	pr_debug("%s %x: %d", __func__, (u32)priv, port);
 
@@ -425,6 +444,21 @@ static void otto_dsa_port_bridge_leave(struct dsa_switch *ds, int port, struct d
 
 	otto_l2_port_action_set(priv, priv->l2->port_static_mv_act, port,
 				OTTO_L2_ACTION_FORWARD);
+	group = otto_lag_find_group_from_port(priv, port);
+	if (priv->l2->trk_static_mv_act && group >= 0) {
+		bool bridged = false;
+
+		for (int i = 0; i < priv->r->cpu_port; i++) {
+			if ((priv->lags_port_members[group] & BIT_ULL(i)) &&
+			    priv->ports[i].bridged) {
+				bridged = true;
+				break;
+			}
+		}
+		if (!bridged)
+			otto_l2_port_action_set(priv, priv->l2->trk_static_mv_act, group,
+						OTTO_L2_ACTION_FORWARD);
+	}
 
 	otto_l2_port_sync_uc_lm(priv, port);
 
@@ -637,6 +671,9 @@ static const struct dsa_switch_ops rtldsa_83xx_switch_ops = {
 	.cls_flower_add		= otto_tc_cls_flower_add,
 	.cls_flower_del		= otto_tc_cls_flower_del,
 	.cls_flower_stats	= otto_tc_cls_flower_stats,
+
+	.devlink_param_get	= otto_l3_devlink_param_get,
+	.devlink_param_set	= otto_l3_devlink_param_set,
 };
 
 static const struct dsa_switch_ops rtldsa_93xx_switch_ops = {
@@ -700,6 +737,9 @@ static const struct dsa_switch_ops rtldsa_93xx_switch_ops = {
 	.cls_flower_add		= otto_tc_cls_flower_add,
 	.cls_flower_del		= otto_tc_cls_flower_del,
 	.cls_flower_stats	= otto_tc_cls_flower_stats,
+
+	.devlink_param_get	= otto_l3_devlink_param_get,
+	.devlink_param_set	= otto_l3_devlink_param_set,
 
 	.port_get_default_prio	= otto_qos_port_get_default_prio,
 	.port_set_default_prio	= otto_qos_port_set_default_prio,
@@ -1093,6 +1133,9 @@ static int otto_dsa_sw_probe(struct platform_device *pdev)
 	err = otto_l3_probe(dev, priv);
 	if (err)
 		goto err_vlan_macs;
+	err = otto_l3_devlink_register(priv);
+	if (err)
+		dev_warn(dev, "L3 devlink parameters unavailable (%d)\n", err);
 
 	otto_rma_setup_global(priv);
 

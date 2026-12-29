@@ -1,0 +1,413 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Sourced by ln6001-mesh. Enrollment uses libuci's volatile override directory.
+# The standalone configuration remains the boot configuration until both
+# routers have verified the live front-hauls.
+dir=/var/run/ln6001-mesh
+saved=/etc/ln6001-mesh
+override=/var/run/uci
+packages='network firewall wireless'
+port_hold=/etc/ln6001-mesh-port
+running() {
+    local worker
+    worker=$(cat owner 2>/dev/null) || return 1
+    case "$worker" in ''|*[!0-9]*) return 1;; esac
+    [ -r "/proc/$worker/cmdline" ] || return 1
+    tr '\0' '\n' <"/proc/$worker/cmdline" 2>/dev/null |
+        grep -Fxq /usr/sbin/ln6001-mesh
+}
+port_free() { [ "$(cat /sys/class/net/lan4/carrier 2>/dev/null)" = 0 ]; }
+q() { uci -q -t "$dir/delta" "$@"; }
+get() { q get "$1"; }
+die() { reason=$1; exit 1; }
+random() { hexdump -n "$1" -v -e '1/1 "%02x"' /dev/urandom; }
+atomic() {
+    local from="$1" to="$2"
+    cp "$from" "$to.lnmesh-new" && chmod 0600 "$to.lnmesh-new" &&
+        mv -f "$to.lnmesh-new" "$to"
+}
+clean_uci() {
+    [ -z "$(uci -q changes)" ] && [ ! -e /tmp/.uci-apply ] &&
+    [ ! -e /var/run/rpcd/uci-apply ]
+}
+regional() {
+    [ "$(cat /tmp/sysinfo/board_name)" = linksys,ln6001 ] &&
+    [ "$(cat /tmp/ln6001-radio/country)" = JP ] &&
+    [ "$(get prplmesh.config.enabled)" = 0 ] &&
+    [ "$(get wireless.radio0.country):$(get wireless.radio1.country):$(get wireless.radio2.country)" = JP:JP:JP ] &&
+    [ "$(get wireless.radio0.band):$(get wireless.radio1.band):$(get wireless.radio2.band)" = 2g:5g:6g ] &&
+    [ "$(iw reg get | grep -c '^country JP: DFS-JP')" = 3 ] &&
+    iw phy wl0 info | awk '
+        $1=="*" && $3=="MHz" && $2+0~/^(5180|5200|5220|5240|6115|6135|6155|6175)$/ {
+            if (/disabled|no IR|radar detection/ || !/dBm/) bad=1
+            ok[$2+0]=1
+        }
+        END { for(i in ok) count++; exit(bad || count!=8) }'
+}
+# One frame per band. Never interpret profile fields as options or shell code.
+valid() {
+    LC_ALL=C awk '
+        /[[:cntrl:]\047\\]/ {bad=1}
+        NR%4==1 && (length<1 || length>32) {bad=1}
+        NR%4==2 && (length<8 || length>63 || /[^ -~]/) {bad=1}
+        NR%4==3 {enc=$0}
+        NR%4==0 {
+            if (enc=="sae" && $0=="2") next
+            if (NR<=8 && enc=="sae-mixed" && $0=="1") next
+            bad=1
+        }
+        END {exit (bad || NR!=12)}' "$1"
+}
+snapshot() {
+    local i a
+    for i in 0 1 2; do
+        a=wireless.default_radio$i
+        [ "$(get "$a.device")" = radio$i ] &&
+        [ "$(get "$a.mode")" = ap ] && [ "$(get "$a.network")" = "$clients" ] &&
+        [ "$(get "$a.disabled" || echo 0)" = 0 ] || return 1
+        get "$a.ssid" && get "$a.key" && get "$a.encryption" && get "$a.ieee80211w" || return 1
+    done
+}
+eligible() {
+    local f i s
+    clean_uci || die busy
+    [ ! -e "$saved" ] && [ ! -e "$port_hold" ] || die busy
+    regional || die unsupported
+    for f in $packages; do
+        [ -f "/etc/config/$f" ] && [ ! -e "$override/$f" ] || die busy
+    done
+    port_free &&
+    [ -e /sys/class/net/br-lan/brif/lan4 ] &&
+    [ "$(get 'network.@device[0].name')" = br-lan ] &&
+    [ ! -e /var/run/netns/lnmesh ] && [ ! -e /sys/class/net/mesh-eth ] &&
+    [ ! -e /sys/class/net/lnwg ] || die port
+    ip -4 route show match 169.254.240.0/28 | grep -qv '^default ' && die busy
+    [ "$(get network.lan.device)" = br-lan ] && [ -d /sys/class/net/br-lan/bridge ] || die unsupported
+    for s in lnmesh lnmeshbr lnleaf lnleafbr lnprofile lnwire lnwiredev lnhandshake; do
+        ! get "network.$s" >/dev/null && ! get "firewall.$s" >/dev/null || die busy
+    done
+    [ "$(uci -q show wireless | grep -c '=wifi-iface$')" = 3 ] || die unsupported
+    [ ! -e /sys/class/net/br-mesh ] && [ ! -e /sys/class/net/br-leaf ] &&
+        [ ! -e /sys/class/net/mesh-wifi ] && [ ! -e /sys/class/net/lnframe ] &&
+        [ ! -e /var/run/netns/lnradio ] || die busy
+    [ -z "$(ip -4 route show match 192.0.2.0/30 | grep -v '^default ')" ] || die busy
+    for i in 0 1 2; do
+        [ "$(get wireless.radio$i.disabled || echo 0)" = 0 ] &&
+        [ -z "$(get wireless.default_radio$i.mlo)" ] &&
+        [ -z "$(get wireless.default_radio$i.wds)" ] || die unsupported
+    done
+    clients=lan
+    snapshot >candidate && valid candidate || die wireless
+    rm -f candidate
+}
+overrides() {
+    local f
+    mkdir -p "$override" original
+    for f in $packages; do
+        cp "/etc/config/$f" "original/$f"
+        [ ! -e "$override/$f" ] || die busy
+        atomic "original/$f" "$override/$f"
+        touch "owns-$f"
+    done
+}
+drop_overrides() {
+    local f
+    for f in $packages; do
+        [ -e "$dir/owns-$f" ] || continue
+        rm -f "$override/$f" "$dir/owns-$f"
+    done
+}
+refresh() {
+    fw4 check >/dev/null 2>&1 &&
+    /etc/init.d/firewall reload >/dev/null 2>&1 &&
+    ubus call network reload >/dev/null
+}
+# A cable inserted during enrollment must never connect two LAN DHCP
+# servers on rollback. Keep LAN4 separate until it has been unplugged.
+isolate_port() {
+    mkdir -p "$override" "$dir/delta" || return 1
+    [ ! -e "$override/network" ] || return 1
+    atomic /etc/config/network "$override/network" || return 1
+    touch holds-port || return 1
+    q del_list 'network.@device[0].ports=lan4' &&
+    q set network.lnwire=interface &&
+    q set network.lnwire.device=lan4 &&
+    q set network.lnwire.proto=none &&
+    q set network.lnwire.delegate=0 &&
+    q commit network
+}
+release_port() {
+    echo port >error
+    [ -e holds-port ] || { isolate_port && refresh; } || return 1
+    while [ ! -e stopping ]; do
+        sleep 3
+        port_free && clean_uci || continue
+        sleep 2
+        port_free && clean_uci || continue
+        rm -f "$override/network" holds-port
+        refresh || return 1
+        rm -f "$port_hold" error
+        return 0
+    done
+}
+purge_session() {
+    rm -rf original delta
+    rm -f ble-result private peer public profile confirmed frame addresses affiliates sent-* incoming secret status next check previous pending current before candidate
+    rm -f request owner
+}
+rollback_pair() {
+    # Discovery runs without network overrides. Do not bounce working APs.
+    [ -e "$port_hold" ] || [ -d original ] || [ -e "$saved/pending" ] || return 0
+    drop_overrides
+    if [ -e "$saved/active" ]; then
+        rm -f "$port_hold"
+        return 0
+    fi
+    restore || return 1
+    rm -rf "$saved.new" delta
+    mkdir -p delta || return 1
+    if [ -e "$port_hold" ]; then
+        if port_free; then rm -f "$port_hold"; else isolate_port || return 1; fi
+    fi
+    refresh
+}
+recover() {
+    drop_paths
+    abort_update
+    if [ -e request ]; then rollback_pair; fi
+    purge_session
+    mkdir -p delta
+    echo interrupt >error
+}
+network_up() {
+    local addr=192.0.2.1 peer=192.0.2.2
+    if [ "$role" = satellite ]; then
+        addr=192.0.2.2
+        peer=192.0.2.1
+        # No address, DHCP server, RA, NAT or local services on the leaf bridge.
+        q batch >/dev/null <<EOF
+set network.lnleafbr=device
+set network.lnleafbr.type=bridge
+set network.lnleafbr.name=br-leaf
+set network.lnleafbr.bridge_empty=1
+set network.lnleafbr.ipv6=0
+set network.lnleaf=interface
+set network.lnleaf.device=br-leaf
+set network.lnleaf.proto=none
+set network.lnleaf.delegate=0
+set firewall.lnleaf=zone
+set firewall.lnleaf.name=lnleaf
+add_list firewall.lnleaf.network=lnleaf
+set firewall.lnleaf.input=REJECT
+set firewall.lnleaf.forward=REJECT
+set firewall.lnleaf.output=REJECT
+EOF
+    fi
+    q batch >/dev/null <<EOF
+set network.lnmeshbr=device
+set network.lnmeshbr.type=bridge
+set network.lnmeshbr.name=br-mesh
+set network.lnmeshbr.bridge_empty=1
+set network.lnmeshbr.ipv6=0
+set network.lnmesh=interface
+set network.lnmesh.device=br-mesh
+set network.lnmesh.proto=static
+set network.lnmesh.ipaddr=$addr
+set network.lnmesh.netmask=255.255.255.252
+set network.lnmesh.delegate=0
+set firewall.lnmesh=zone
+set firewall.lnmesh.name=lnmesh
+add_list firewall.lnmesh.network=lnmesh
+set firewall.lnmesh.input=REJECT
+set firewall.lnmesh.forward=REJECT
+set firewall.lnmesh.output=ACCEPT
+EOF
+    if [ "$role" = controller ]; then
+        q batch >/dev/null <<EOF
+set firewall.lnprofile=rule
+set firewall.lnprofile.src=lnmesh
+set firewall.lnprofile.src_ip=$peer
+set firewall.lnprofile.dest_ip=$addr
+set firewall.lnprofile.proto=tcp
+set firewall.lnprofile.dest_port=49761
+set firewall.lnprofile.target=ACCEPT
+EOF
+    fi
+    wire_config
+    q commit firewall
+    q commit network
+    refresh
+    for _ in $(seq 1 12); do
+        if [ -d /sys/class/net/br-mesh/bridge ] &&
+           ip -4 -o addr show dev br-mesh | grep -qF " $addr/30 "; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+
+# Power loss before the last rename leaves the standalone files available
+# for the early boot hook, before netifd, dnsmasq and fw4 can start.
+save_pair() {
+    local f
+    clean_uci && port_free || return 1
+    [ ! -e "$saved" ] && [ ! -e "$saved.new" ] || return 1
+    for f in $packages; do
+        cmp -s "original/$f" "/etc/config/$f" || return 1
+    done
+    mkdir "$saved.new"
+    cp -R original "$saved.new/"
+    [ "$(wc -c <peer)" -eq 44 ]
+    cp secret private public peer "$saved.new/"
+    printf '%s\n' "$mac" >"$saved.new/mld"
+    if [ "$role" = satellite ]; then cp affiliates "$saved.new/"; fi
+    echo "$role" >"$saved.new/pending"
+    for f in $packages; do
+        sha256sum "$override/$f" | cut -c1-64 >"$saved.new/$f.hash"
+    done
+    sync
+    mv "$saved.new" "$saved"
+    sync
+    for f in $packages; do atomic "$override/$f" "/etc/config/$f"; done
+    sync
+    mv "$saved/pending" "$saved/active"
+    sync
+    rm -f "$port_hold"
+    drop_overrides
+}
+restore() {
+    local f path
+    if [ -f "$saved/leaving" ]; then
+        path="$saved/restore"
+    elif [ -f "$saved/pending" ]; then
+        path="$saved/original"
+    else
+        return 0
+    fi
+    for f in $packages; do
+        [ -s "$path/$f" ] && atomic "$path/$f" "/etc/config/$f" || return 1
+    done
+    sync
+    mv "$saved" "$saved.old" && rm -rf "$saved.old"
+}
+restore_radio() {
+    local field value
+    uci -q -c "$tmp" -t "$tmp/delta" delete wireless.lnback
+    for field in radio1.channel radio2.channel radio1.htmode radio2.htmode \
+            default_radio0.ifname default_radio1.ifname default_radio2.ifname; do
+        if value=$(uci -q -c "$saved/original" -t "$dir/delta" get "wireless.$field"); then
+            uci -q -c "$tmp" -t "$tmp/delta" set "wireless.$field=$value"
+        else
+            uci -q -c "$tmp" -t "$tmp/delta" delete "wireless.$field" || :
+        fi
+    done
+    uci -q -c "$tmp" -t "$tmp/delta" commit wireless
+}
+leave_pair() {
+    local f s tmp="$saved/restore"
+    clean_uci || return 1
+    [ -s "$saved/active" ] || return 1
+    mkdir -p "$tmp/delta"
+    for f in $packages; do
+        [ ! -e "$override/$f" ] || return 1
+        if { [ "$f" = wireless ] && [ "$(cat "$saved/active")" = satellite ]; } ||
+           [ "$(sha256sum "/etc/config/$f" | cut -c1-64)" = "$(cat "$saved/$f.hash")" ]; then
+            cp "$saved/original/$f" "$tmp/$f"
+        else
+            # Keep controller SSID/password edits and unrelated LAN/WAN changes.
+            cp "/etc/config/$f" "$tmp/$f"
+            if [ "$f" = wireless ]; then
+                restore_radio
+                continue
+            fi
+            for s in lnmesh lnmeshbr lnleaf lnleafbr lnprofile lnwire lnwiredev lnhandshake; do
+                uci -q -c "$tmp" -t "$tmp/delta" delete "$f.$s" || :
+            done
+            if [ "$f" = network ]; then
+                [ "$(uci -q -c "$tmp" -t "$tmp/delta" get 'network.@device[0].name')" = br-lan ] || return 1
+                uci -q -c "$tmp" -t "$tmp/delta" add_list 'network.@device[0].ports=lan4'
+            fi
+            uci -q -c "$tmp" -t "$tmp/delta" commit "$f"
+        fi
+    done
+    sync
+    port_free || return 1
+    mv "$saved/active" "$saved/leaving"
+    sync
+    restore
+}
+fronts_up() {
+    local i ap index
+    for i in 0 1 2; do
+        [ -e "/sys/class/net/$bridge/brif/front$i" ] || return 1
+        ap=$(hostapd_cli -i "front$i" status 2>/dev/null) || return 1
+        echo "$ap" | grep -qx 'state=ENABLED' || return 1
+        [ "$(cat "/sys/class/net/front$i/carrier")" = 1 ] || return 1
+        case "$i:$(echo "$ap" | sed -n 's/^freq=//p')" in
+            0:24[0-9][0-9]|1:5180|2:6135) ;;
+            *) return 1;;
+        esac
+        index=$(echo "$ap" | sed -n "s/^bss\\[\\([0-9]*\\)\\]=front$i$/\\1/p")
+        [ -n "$index" ] || return 1
+        echo "$ap" | grep -Fxq "ssid[$index]=$(get wireless.default_radio$i.ssid)" || return 1
+    done
+}
+set_profile() {
+    local i a ssid pass enc pmf
+    valid "$1" || return 1
+    {
+        for i in 0 1 2; do
+            a=wireless.default_radio$i
+            IFS= read -r ssid
+            IFS= read -r pass
+            IFS= read -r enc
+            IFS= read -r pmf
+            printf "set %s.ssid='%s'\nset %s.key='%s'\n" "$a" "$ssid" "$a" "$pass"
+            printf "set %s.encryption=%s\nset %s.ieee80211w=%s\nset %s.disabled=0\n" "$a" "$enc" "$a" "$pmf" "$a"
+        done
+    } <"$1" | q batch >/dev/null || return 1
+    snapshot >check && cmp -s check "$1" && q commit wireless && wifi reload
+}
+
+# Active pairs try updates in tmpfs. An interrupted reload leaves the
+# last working configuration on disk, including on power loss.
+abort_update() {
+    [ -e updating ] || return 0
+    q revert wireless || :
+    rm -f "$override/wireless" updating before
+    wifi reload
+}
+apply_profile() {
+    local file=/etc/config/wireless ready=0
+    valid incoming && clean_uci || return 1
+    if snapshot >previous && cmp -s previous incoming; then
+        fronts_up || return 1
+    else
+        if [ ! -e request ]; then
+            [ ! -e "$override/wireless" ] && mkdir -p "$override" &&
+                cp "$file" before && touch updating || return 1
+            if ! atomic before "$override/wireless"; then
+                rm -f before updating "$override/wireless.lnmesh-new"
+                return 1
+            fi
+        fi
+        if set_profile incoming; then
+            for _ in $(seq 1 25); do
+                sleep 2
+                if fronts_up; then ready=1; break; fi
+            done
+        fi
+        if [ "$ready" != 1 ] || ! clean_uci || ! snapshot >check || ! cmp -s incoming check; then
+            [ ! -e request ] || die wireless
+            abort_update || die wireless
+            return 1
+        fi
+        if [ -e updating ]; then
+            if ! cmp -s before "$file" || ! atomic "$override/wireless" "$file"; then
+                abort_update || die wireless
+                return 1
+            fi
+            rm -f "$override/wireless" updating before || die wireless
+        fi
+    fi
+    snapshot >current && cmp -s current incoming
+}

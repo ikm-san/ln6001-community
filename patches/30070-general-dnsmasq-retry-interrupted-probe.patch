@@ -1,0 +1,103 @@
+diff --git a/package/network/services/dnsmasq/Makefile b/package/network/services/dnsmasq/Makefile
+--- a/package/network/services/dnsmasq/Makefile
++++ b/package/network/services/dnsmasq/Makefile
+@@ -10,7 +10,7 @@
+ PKG_NAME:=dnsmasq
+ PKG_UPSTREAM_VERSION:=2.93
+ PKG_VERSION:=$(subst test,~~test,$(subst rc,~rc,$(PKG_UPSTREAM_VERSION)))
+-PKG_RELEASE:=28
++PKG_RELEASE:=30
+ 
+ PKG_SOURCE:=$(PKG_NAME)-$(PKG_UPSTREAM_VERSION).tar.xz
+ PKG_SOURCE_URL:=https://thekelleys.org.uk/dnsmasq/
+diff --git a/package/network/services/dnsmasq/files/dnsmasq.init b/package/network/services/dnsmasq/files/dnsmasq.init
+--- a/package/network/services/dnsmasq/files/dnsmasq.init
++++ b/package/network/services/dnsmasq/files/dnsmasq.init
+@@ -178,7 +178,7 @@
+ 	local ifname="$1"
+ 	local stamp="$DHCPPROBEDIR/$ifname"
+ 	local now="$(dhcp_probe_now)"
+-	local up token
++	local up token pid joined=
+ 
+ 	mkdir -p "$DHCPPROBEDIR"
+ 
+@@ -186,13 +186,20 @@
+ 	read -r up _ < /proc/uptime
+ 	token="$$-${up%.*}-${up#*.}"
+ 
++	# procd removes an instance's cgroup when its main process exits.
++	# A restart requested from that instance must finish its own probe.
++	grep -qs '^0::/services/' /proc/self/cgroup && joined=1
++
+ 	# Before the probe is started
+ 	echo "$now - $token" > "$stamp.probing"
+ 
+ 	# Not with the lock of the service, which is file descriptor 1000
+ 	(
+-		udhcpc -n -q -s /bin/true -t 1 -i "$ifname" && rv=1 || rv=0
+-		echo "$rv" > "$stamp.res.$token"
++		rv=0
++		udhcpc -n -q -s /bin/true -t 1 -i "$ifname" && rv=1 || [ "$?" = 1 ] || exit 1
++		echo "$rv" > "$stamp.res.$token" || exit 1
++		# The caller already holds the lock and will take this result.
++		[ -z "$joined" ] || exit 0
+ 
+ 		# Not with what this run knew of the interfaces
+ 		network_flush_cache
+@@ -201,7 +208,27 @@
+ 		exec /etc/init.d/dnsmasq reload
+ 	) </dev/null >/dev/null 2>&1 1000>&- &
+ 
+-	echo "$now $! $token" > "$stamp.probing"
++	pid=$!
++	echo "$now $pid $token" > "$stamp.probing"
++	if [ -n "$joined" ]; then
++		wait "$pid" && dhcp_probe_take "$ifname" || return 2
++		return "$(cat "$stamp.dhcp")"
++	fi
++
++	# After boot a killed worker can leave no event to retry the probe.
++	# Recheck once, without assuming the absence of another DHCP server.
++	[ "$retry_if" != "$ifname" ] || return 2
++	(
++		network_flush_cache
++		export DNSMASQ_PROBE_RETRY="$ifname $token"
++		# The process group that launched the probe may also be gone.
++		exec setsid sh -c '
++			sleep "$1"
++			[ -e "$2" ] || exit 0
++			exec /etc/init.d/dnsmasq reload
++		' dnsmasq-retry "$((DHCPPROBEMAX + 1))" "$stamp.probing"
++	) </dev/null >/dev/null 2>&1 1000>&- &
++	return 2
+ }
+ 
+ # Called before the configurations are written, with the instance when the
+@@ -248,7 +275,6 @@
+ 	esac
+ 
+ 	dhcp_probe_start "$ifname"
+-	return 2
+ }
+ 
+ # A section which gets a DHCPv4 range once its interface is up, as
+@@ -1764,7 +1790,17 @@
+ 
+ reload_service() {
+ 	local instance="$1"
+-	local cfg running=""
++	local cfg running="" retry_if start pid token
++
++	# Under the service lock, ignore retries from before a stop or a new
++	# probe. Normal reload processing takes any result already written.
++	if [ -n "$DNSMASQ_PROBE_RETRY" ]; then
++		retry_if="${DNSMASQ_PROBE_RETRY%% *}"
++		[ -e "$DHCPPROBEDIR/$retry_if.probing" ] || return 0
++		read -r start pid token < "$DHCPPROBEDIR/$retry_if.probing" || return 0
++		[ "$retry_if $token" = "$DNSMASQ_PROBE_RETRY" ] || return 0
++		unset DNSMASQ_PROBE_RETRY
++	fi
+ 
+ 	[ -n "$DNSMASQ_PROBE" ] && dhcp_probe_end $DNSMASQ_PROBE
+ 

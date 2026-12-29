@@ -1,0 +1,553 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Two-node Community mesh. Only a clean first boot can listen for a controller.
+set -eu
+umask 077
+export LC_ALL=C
+. /usr/libexec/ln6001-mesh-config
+. /usr/libexec/ln6001-mesh-wire
+tool=/usr/libexec/ln6001-profile
+service=/etc/init.d/ln6001-mesh
+role=off
+transport=none
+links=
+peers=
+sync=idle
+reason=failed
+monitor=
+server=
+pairer=
+progress() { echo "$1" >phase; }
+status() {
+    printf '{"role":"%s","state":"%s","transport":"%s","links":[%s],"peers":[%s],"sync":"%s","reason":"%s"}\n' \
+        "$role" "$1" "$transport" "$links" "$peers" "$sync" "${2:-}" >next
+    mv next status
+}
+fresh() {
+    [ -f factory ] && [ ! -e request.block ] &&
+        [ ! -e "$saved" ] && [ ! -e "$port_hold" ] &&
+        [ "$(cat /sys/class/net/wan/carrier)" = 0 ] && port_free &&
+        [ "$(cut -d. -f1 /proc/uptime)" -lt "$(cat expires)" ] &&
+        clean_uci && sha256sum -c factory >/dev/null 2>&1 || return 1
+    local dev stations
+    for dev in $(iw dev | awk '/Interface/{print $2}'); do
+        stations=$(iw dev "$dev" station dump) || return 1
+        [ -z "$stations" ] || return 1
+    done
+}
+listen() {
+    [ -e /tmp/ln6001-fresh ] && [ ! -e "$saved" ] || exit 0
+    mkdir -p "$dir"
+    cd "$dir"
+    [ ! -e request ] && [ ! -e request.block ] || exit 0
+    echo $(( $(cut -d. -f1 /proc/uptime) + 300 )) >expires
+    sha256sum /etc/shadow /etc/config/network /etc/config/wireless /etc/config/firewall /etc/config/dhcp >factory
+    trap 'rm -f factory expires' EXIT
+    local attempts=0 rc
+    sleep 12
+    while fresh && [ ! -e request ]; do
+        rc=0
+        /usr/libexec/ln6001-ble probe || rc=$?
+        case "$rc" in
+            0)
+                fresh || exit 0
+                /usr/sbin/ln6001-mesh join || exit 0
+                # Wait for commit or completed rollback. Only this listener
+                # owns the initial configuration snapshot and expiry.
+                attempts=$((attempts+1))
+                while [ -e request ] || [ -e owner ]; do
+                    [ ! -e "$saved/active" ] && [ ! -e stopping ] &&
+                        [ "$(cut -d. -f1 /proc/uptime)" -lt "$(cat expires)" ] || exit 0
+                    sleep 1
+                done
+                [ "$attempts" -lt 3 ] && [ -s error ] || exit 0
+                case "$(cat error)" in
+                    failed|timeout|interrupt) sleep 2;;
+                    *) exit 0;;
+                esac;;
+            2|4) sleep 2;;
+            *) exit 0;;
+        esac
+    done
+}
+case "${1:-}" in
+    listen) listen; exit 0;;
+    early)
+        rm -rf "$saved.new" "$saved.old"
+        if [ -e "$saved/pending" ] || [ -e "$saved/leaving" ]; then
+            touch "$port_hold"
+            restore
+            mkdir -p "$dir"
+            echo interrupt >"$dir/error"
+        fi
+        if [ -e "$saved/active" ]; then
+            rm -f "$port_hold"
+        elif [ -f "$port_hold" ]; then
+            mkdir -p "$dir/delta"
+            cd "$dir"
+            isolate_port
+        fi
+        exit 0;;
+    pair|join|cancel|leave|run) ;;
+    *) echo 'ln6001-mesh pair | cancel | leave'; exit 2;;
+esac
+mkdir -p "$dir/delta"
+cd "$dir"
+if [ "$1" != run ]; then
+    exec 9>"$dir/action"
+    flock -n 9 || exit 1
+    case "$1" in
+        pair|join)
+            [ ! -e owner ] && [ ! -e request ] && [ ! -e "$saved" ] || exit 1
+            trap 'echo "$reason" >error; rm -f candidate request status' EXIT
+            eligible
+            # A new Bluetooth window must have a fresh procd retry budget.
+            "$service" stop >/dev/null 2>&1 || :
+            rm -f error
+            if [ "$1" = join ]; then
+                fresh || exit 1
+                echo satellite >request
+            else
+                touch request.block
+                echo controller >request
+            fi
+            status waiting
+            "$service" start >/dev/null 2>&1
+            trap - EXIT
+            exit 0;;
+        cancel) [ -f request ] && [ ! -e "$saved/active" ] || exit 1;;
+        leave)
+            [ -f "$saved/active" ] && clean_uci || exit 1
+            if ! port_free; then
+                echo port >error
+                exit 1
+            fi;;
+    esac
+    resume() {
+        rm -f stopping
+        if [ -e "$saved/active" ] || [ -e "$port_hold" ]; then
+            "$service" start >/dev/null 2>&1
+        fi
+    }
+    trap resume EXIT
+    : >stopping
+    "$service" stop >/dev/null 2>&1
+    for _ in $(seq 1 35); do [ -f owner ] || break; sleep 1; done
+    if [ -f owner ]; then
+        ! running || exit 1
+        recover
+    fi
+    if [ "$1" = leave ]; then
+        port_free || { echo port >error; exit 1; }
+        leave_pair
+        refresh
+    elif [ -f "$saved/active" ]; then
+        exit 1
+    fi
+    rm -f status request error phase
+    exit 0
+fi
+# Do not let procd respawn an idle instance after a failed enrollment
+# or after releasing LAN4. Serialize with a new button press.
+retire() (
+    exec 9>"$dir/action"
+    flock -n 9 || exit 0
+    [ ! -e request ] && [ ! -e "$saved/active" ] &&
+        [ ! -e "$port_hold" ] && [ ! -e stopping ] || exit 0
+    ubus -S call service delete '{"name":"ln6001-mesh"}' >/dev/null 2>&1 || :
+)
+if [ -s owner ]; then
+    ! running || exit 1
+    recover
+fi
+if [ -e "$port_hold" ]; then release_port; fi
+[ -e request ] || [ -f "$saved/active" ] || { retire; exit 0; }
+echo $$ >owner
+cleanup() {
+    code=$?
+    trap - EXIT INT TERM
+    set +e
+    for pid in "$pairer" "$monitor" "$server"; do
+        [ -n "$pid" ] || continue
+        kill "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+    done
+    drop_paths
+    if [ -e request ]; then
+        rollback_pair
+    fi
+    abort_update
+    if [ ! -e stopping ] && [ "$code" != 0 ]; then echo "$reason" >error; fi
+    purge_session
+    if [ -e "$port_hold" ] && [ ! -e stopping ]; then release_port; fi
+    retire
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+set_role() {
+    case "$role" in
+        controller) bridge=br-lan; clients=lan;;
+        satellite) bridge=br-leaf; clients=lnleaf;;
+        *) die invalid;;
+    esac
+    wire_addresses
+}
+enroll() {
+    local rc materials target
+    progress bluetooth
+    target=$(cat request)
+    case "$target" in
+        controller) role=controller;;
+        satellite) fresh || die busy;;
+        *) die invalid;;
+    esac
+    status pairing
+    /usr/libexec/ln6001-ble "$target" >ble-result 2>/dev/null &
+    pairer=$!
+    rc=0
+    wait "$pairer" || rc=$?
+    pairer=
+    case "$rc" in
+        0) ;;
+        2) die timeout;;
+        3) die overlap;;
+        *) die failed;;
+    esac
+    read -r role materials <ble-result || die invalid
+    rm -f ble-result
+    [ "$role" = "$target" ] || die invalid
+    if [ "$role" = satellite ]; then fresh || die busy; fi
+    case "$role" in
+        controller) ;;
+        satellite) [ "$(cat /sys/class/net/wan/carrier)" = 0 ] || die busy;;
+        *) die invalid;;
+    esac
+    [ "${#materials}" = 60 ] || die invalid
+    case "$materials" in *[!a-f0-9]*) die invalid;; esac
+    suffix=$(printf '%s' "$materials" | cut -c49-60)
+    printf '%s' "$materials" | cut -c1-48 | tr -d '\n' >secret
+    [ "$(wc -c <secret)" = 48 ] || die failed
+    sync=pending
+    status waiting
+}
+backhaul() {
+    local i bh octets
+    progress backhaul
+    regional || die unsupported
+    # Leave the three standard AP sections available to the Wi-Fi settings UI.
+    # The private mesh passphrase is not used on any client BSS.
+    bh=$({ printf 'LN6001 SAE '; cat secret; } | sha256sum | cut -c1-48)
+    if [ "$role" = satellite ]; then
+        # The satellite enables client APs only after it receives the profile.
+        for i in 0 1 2; do q set "wireless.default_radio$i.disabled=1"; done
+    fi
+    q set wireless.radio1.channel=36
+    q set wireless.radio2.channel=37
+    for i in 1 2; do q set "wireless.radio$i.htmode=EHT80"; done
+    q batch >/dev/null <<EOF
+set wireless.lnback=wifi-iface
+add_list wireless.lnback.device=radio1
+add_list wireless.lnback.device=radio2
+set wireless.lnback.mlo=1
+set wireless.lnback.network=lnmesh
+set wireless.lnback.wds=1
+set wireless.lnback.encryption=sae
+set wireless.lnback.sae_pwe=1
+set wireless.lnback.ieee80211w=2
+set wireless.lnback.ssid=LNlink-$suffix
+set wireless.lnback.key=$bh
+set wireless.lnback.disabled=0
+EOF
+    # During pairing the client APs already own their addresses. At boot
+    # the MLD may start first. Reserve local addresses once in the saved
+    # backhaul section so either order keeps the peer's pinned identity.
+    octets=$(random 5)
+    case "$octets" in *[!0-9a-f]*) die failed;; esac
+    [ "${#octets}" = 10 ] || die failed
+    octets=$(echo "$octets" | sed 's/../:&/g')
+    q set "wireless.lnback.macaddr=02$octets"
+    q reorder wireless.lnback=0
+    if [ "$role" = controller ]; then
+        q add_list "wireless.lnback.radio_macaddr=02$octets"
+        q add_list "wireless.lnback.radio_macaddr=06$octets"
+        q set wireless.lnback.mode=ap
+        q set wireless.lnback.ifname=mlap10
+        q set wireless.lnback.wds_bridge=br-mesh
+    else
+        q set wireless.lnback.mode=sta
+        q set wireless.lnback.ifname=mlsta10
+        q delete wireless.radio1.scan_list || :
+        q delete wireless.radio2.scan_list || :
+        q add_list wireless.radio1.scan_list=5180
+        q add_list wireless.radio2.scan_list=6135
+    fi
+    for i in 0 1 2; do
+        q set "wireless.default_radio$i.ifname=front$i"
+        q set "wireless.default_radio$i.network=$clients"
+        if [ "$role" = controller ]; then q set "wireless.default_radio$i.disabled=0"; fi
+    done
+    q commit wireless
+    wifi reload
+}
+station() { wpa_cli -i mlsta10 "$@"; }
+allowed() {
+    [ "$(get network.lnmesh.device)" = br-mesh ] &&
+    [ "$(get wireless.lnback.network)" = lnmesh ] &&
+    [ "$(get wireless.lnback.encryption)" = sae ] &&
+    [ "$(get wireless.lnback.ieee80211w)" = 2 ] &&
+    [ "$(get wireless.lnback.mlo)" = 1 ] &&
+    [ "$(get wireless.radio1.country):$(get wireless.radio2.country)" = JP:JP ] &&
+    [ ! -e /sys/class/net/lan4/master ] &&
+    [ "$(get wireless.radio1.channel)" = 36 ] &&
+    [ "$(get wireless.radio2.channel)" = 37 ] &&
+    [ "$(get wireless.radio1.htmode)" = EHT80 ] &&
+    [ "$(get wireless.radio2.htmode)" = EHT80 ] &&
+    [ "$(get prplmesh.config.enabled)" = 0 ] &&
+    [ "$(cat /tmp/ln6001-radio/country)" = JP ] &&
+    nft list chain inet fw4 forward_lnmesh | grep -q reject &&
+    { [ "$role" = controller ] ||
+        { [ "$(get network.lnleaf.device)" = br-leaf ] &&
+          [ "$(get network.lnleaf.proto)" = none ] &&
+          nft list chain inet fw4 forward_lnleaf | grep -q reject; }; }
+}
+
+observe() {
+    links=
+    peers=
+    transport=none
+    if [ "$role" = satellite ]; then
+        mask=0
+        ifaces=mlsta10
+        sta=$(station status 2>/dev/null) || return 0
+        echo "$sta" | grep -qx 'wpa_state=COMPLETED' || return 0
+        echo "$sta" | grep -qx 'key_mgmt=SAE' || return 0
+        mac=$(echo "$sta" | sed -n 's/^ap_mld_addr=//p')
+        [ -d /sys/class/net/br-mesh/brif/mlsta10 ] || return 0
+        active=$(cat /sys/kernel/debug/ieee80211/wl0/netdev:mlsta10/active_links 2>/dev/null || :)
+        case "$active" in
+            0x1|0x2|0x3)
+                mask=$(iw dev mlsta10 link | awk -v m="$((active))" '
+                    /inconsistent MLD/ {bad=1}
+                    $1=="Link" {id=$2; next}
+                    $1=="freq:" && id!="" {
+                        if (id==0 && $2+0==5180 && m%2) five=1
+                        if (id==1 && $2+0==6135 && m>=2) six=2
+                        id=""
+                    }
+                    END {print bad?0:five+six}')
+                ;;
+        esac
+    else
+        mask=0
+        # The kernel reports four-address peers on the AP VLAN, not on
+        # hostapd's per-link control socket. Count one MLD exactly once.
+        ifaces=
+        for path in /sys/class/net/mlap10.sta*; do
+            [ -e "$path" ] || continue
+            ifaces="$ifaces ${path##*/}"
+        done
+    fi
+    peers=$(for dev in $ifaces; do iw dev "$dev" station dump 2>/dev/null || :; done |
+        awk '/^Station / {a=$2} $1=="signal:" && a!="" && $2~/^-[0-9]+$/ && !seen[a]++ {
+          if (a~/^[0-9a-f:]+$/ && length(a)==17) {
+            printf "%s{\"address\":\"%s\",\"signal\":%d}",sep,a,$2; sep=","
+          }
+        }')
+    if [ "$role" = controller ]; then
+        set -- $ifaces
+        [ "$#" = 1 ] || return 0
+        [ -d "/sys/class/net/br-mesh/brif/$1" ] || return 0
+        stations=$(iw dev "$1" station dump 2>/dev/null) || return 0
+        mac=$(echo "$stations" | awk '$1=="Station"{print $2}')
+        [ "${#mac}" = 17 ] || return 0
+        case "$mac" in *[!0-9a-f:]*) return 0;; esac
+        echo "$stations" | grep -Eq 'authorized:[[:space:]]+yes' || return 0
+        dir_ap=/sys/kernel/debug/ieee80211/wl0/netdev:mlap10/stations/$mac
+        for n in 0 1; do
+            [ -r "$dir_ap/link-$n/addr" ] || continue
+            ap=mlap10_link$n
+            hostapd_cli -i "$ap" sta "$mac" 2>/dev/null | grep -Eq '^flags=.*\[AUTHORIZED\]' || continue
+            freq=$(hostapd_cli -i "$ap" status 2>/dev/null | sed -n 's/^freq=//p')
+            case "$n:$freq" in 0:5180|1:6135) mask=$((mask | (1 << n)));; esac
+        done
+    fi
+    echo "$mac" | grep -Eq '^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$' || return 0
+    [ "$mac" != 00:00:00:00:00:00 ] || return 0
+    if [ -f "$saved/active" ]; then
+        [ "$mac" = "$(cat "$saved/mld")" ] || { peers=; return 0; }
+    fi
+    case "$mask" in
+        0x1|1) links='"5 GHz"';;
+        0x2|2) links='"6 GHz"';;
+        0x3|3) links='"5 GHz","6 GHz"';;
+        *) return 0;;
+    esac
+    transport=wireless
+}
+# Deliver both affiliated radio addresses inside the authenticated profile.
+# A restarted satellite can then validate a missing link before roaming to it.
+affiliates() {
+    local n cfg freq address
+    for n in 0 1; do
+        cfg=$(hostapd_cli -i "mlap10_link$n" status 2>/dev/null) || return 1
+        echo "$cfg" | grep -Fxq "link_id=$n" || return 1
+        echo "$cfg" | grep -Fxq 'bss[0]=mlap10' || return 1
+        freq=$(echo "$cfg" | sed -n 's/^freq=//p')
+        address=$(echo "$cfg" | sed -n 's/^bssid\[0\]=//p')
+        case "$n:$freq" in 0:5180|1:6135) ;; *) return 1;; esac
+        printf '%s %s\n' "$freq" "$address"
+    done
+    cat public && echo
+}
+split_profile() {
+    local key
+    [ "$(wc -l <frame)" -eq 15 ] || return 1
+    key=$(sed -n '15p' frame)
+    echo "$key" | grep -Eq '^[A-Za-z0-9+/]{43}=$' || return 1
+    if [ -s peer ]; then
+        [ "$(cat peer)" = "$key" ] || return 1
+    else
+        printf '%s' "$key" >peer
+    fi
+    sed -n '1,12p' frame >incoming
+    valid incoming || return 1
+    sed -n '13,14p' frame >addresses
+    [ "$(grep -Ec '^(5180|6135) [0-9a-f][02468ace](:[0-9a-f]{2}){5}$' addresses)" = 2 ] &&
+        awk 'NR==1 {a=$2; f=$1} NR==2 {exit (f!="5180" || $1!="6135" || $2==a)}' addresses &&
+        ! grep -q '00:00:00:00:00:00' addresses && mv addresses affiliates
+}
+controller_sync() {
+    if clean_uci && snapshot >pending && valid pending && fronts_up && affiliates >>pending; then
+        if ! cmp -s pending profile; then
+            mv pending profile
+            rm -f confirmed
+        fi
+        if [ -z "$server" ] || ! kill -0 "$server" 2>/dev/null; then
+            "$tool" serve <secret &
+            server=$!
+        fi
+        if [ "$transport" != none ] && cmp -s profile confirmed; then sync=applied; else sync=pending; fi
+    else
+        rm -f profile
+        sync=error
+    fi
+}
+satellite_sync() {
+    if [ "$transport" = none ]; then sync=pending; return 0; fi
+    case "$sync" in
+        applied) [ $((tick%5)) = 0 ] || return 0;;
+        error) [ $((tick%4)) = 0 ] || return 0;;
+    esac
+    if transfer_profile fetch >frame && split_profile && apply_profile &&
+        { cat affiliates peer; echo; } >>current && transfer_profile confirm; then
+        sync=applied
+    else
+        sync=error
+    fi
+    rm -f incoming check previous current frame addresses
+}
+supervise() {
+    if [ -n "$monitor" ] && ! kill -0 "$monitor" 2>/dev/null; then
+        wait "$monitor" 2>/dev/null || :
+        monitor=
+        retry=$((tick+3))
+    fi
+    # The first association can predate the beacon on the other band.
+    if [ "$state" = degraded ] && [ -z "$monitor" ] && [ $((tick%4)) = 0 ]; then
+        station scan freq=5180,6135 >/dev/null 2>&1 || :
+    fi
+    if [ -n "$links" ] && [ -z "$monitor" ] && [ "$tick" -ge "$retry" ] &&
+       [ -s affiliates ] && [ -f "$saved/active" ]; then
+        /usr/libexec/ln6001-mlo >/dev/null 2>&1 &
+        monitor=$!
+    fi
+}
+if [ -f request ]; then
+    eligible
+    enroll
+    # Recheck the live settings and port after the Bluetooth exchange.
+    eligible
+    set_role
+    touch "$port_hold"
+    sync
+    overrides
+    progress network
+    network_up
+    [ -d /sys/class/net/br-mesh/bridge ] &&
+        [ -z "$(ls /sys/class/net/br-mesh/brif)" ] &&
+        nft list chain inet fw4 forward_lnmesh | grep -q reject || die failed
+    backhaul
+    deadline=$(($(cut -d. -f1 /proc/uptime)+145))
+else
+    progress resume
+    role=$(cat "$saved/active")
+    set_role
+    for f in private public peer secret; do cp "$saved/$f" "$f"; done
+    if [ -f "$saved/affiliates" ]; then cp "$saved/affiliates" affiliates; fi
+    [ "$(wc -c <secret)" -eq 48 ] || die invalid
+    for _ in $(seq 1 90); do regional && break; sleep 1; done
+    regional || die unsupported
+    sync=pending
+    status offline
+fi
+progress monitor
+tick=0
+retry=0
+update=0
+while sleep 1; do
+    was_wired=$wired
+    if [ -f "$saved/active" ]; then wire_poll; fi
+    now=$(cut -d. -f1 /proc/uptime)
+    if [ "$was_wired" = "$wired" ] && [ "$now" -lt "$update" ]; then continue; fi
+    update=$((now+3))
+    if [ -e request ]; then
+        port_free || die port
+        [ "$(cut -d. -f1 /proc/uptime)" -lt "$deadline" ] || die timeout
+        [ "$role" != satellite ] || [ "$(cat /sys/class/net/wan/carrier)" = 0 ] || die busy
+    fi
+    if ! allowed; then
+        if [ -n "$monitor" ]; then
+            kill "$monitor" 2>/dev/null || :
+            wait "$monitor" 2>/dev/null || :
+            monitor=
+        fi
+        drop_paths
+        transport=none; links=; peers=; sync=error
+        if [ -e request ]; then die invalid; fi
+        status error invalid
+        continue
+    fi
+    observe
+    # A one-link roam can briefly withdraw the peer. Stop forwarding at
+    # once, but recheck authorization before tearing the tunnel down.
+    if [ -z "$links" ] && [ "$wired" = 0 ] && [ -e owns-radio ] &&
+        [ -e /sys/class/net/mesh-wifi/master ] &&
+        ip link set dev mesh-wifi nomaster down; then
+        sleep 1
+        if allowed; then observe; fi
+    fi
+    case "$links" in
+        '"5 GHz","6 GHz"') state=connected;;
+        ?*) state=degraded;;
+        *) state=offline;;
+    esac
+    if [ "$role" = satellite ]; then supervise; fi
+    if [ "$wired" = 1 ]; then state=connected; wire_status; fi
+    # Repair forwarding first. Status/profile I/O must not delay failover.
+    if [ -f "$saved/active" ] && ! set_path; then
+        drop_paths
+        status error failed
+        continue
+    fi
+    if [ "$role" = controller ]; then controller_sync; else satellite_sync; fi
+    if [ "$sync" = applied ] && [ -n "$links" ] && [ -e request ]; then
+        [ ! -e stopping ] || exit 0
+        save_pair
+        rm -f request
+        rm -rf original
+        set_path
+    fi
+    if [ -e request ]; then status waiting; else status "$state"; fi
+    tick=$((tick+1))
+done
+

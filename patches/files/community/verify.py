@@ -63,9 +63,11 @@ def main():
     versions = dict(line.split(" - ", 1) for line in manifest.read_text().splitlines())
     need(len(versions) == len(manifest.read_text().splitlines()), "Duplicate manifest entry")
     root = single(base, "build_dir/target-*/root-qualcommbe")
+    need((root / "etc/openwrt_version").read_text().strip() == (base / "version").read_text().strip(),
+         "Installed revision is stale. Run make package/base-files/clean and rebuild.")
     need(versions == installed(root / "lib/apk/db/installed"), "Installed packages differ from manifest")
     required = """ln6001-stock-board-data auto-ipoe ln6001-community
-        prplmesh luci-base luci-mod-network luci-mod-system luci-i18n-base-ja uhttpd
+        prplmesh wireguard-tools kmod-vxlan kmod-veth luci-base luci-mod-network luci-mod-system luci-i18n-base-ja uhttpd
         luci-compat luci-lua-runtime luci-lib-base luci-lib-nixio luci-lib-ip
         luci-lib-jsonc liblucihttp-lua ucode-mod-lua
         kmod-ath11k-ahb kmod-ath12k wpad-mbedtls wireless-regdb uboot-envtools
@@ -98,6 +100,9 @@ def main():
         libarchive liblzma libbz2-1.0 libxml2-16 libfdt""".split()
     need(not list((root / "etc/rc.d").glob("S*radsecproxy")),
          "RadSecProxy must wait for local configuration")
+    need((root / "etc/init.d/mwan3").is_file() and
+         not list((root / "etc/rc.d").glob("S*mwan3")),
+         "mwan3 must be installed and disabled by default")
     adblock = (root / "etc/config/adblock").read_text()
     for option, expected in (("adb_enabled", "0"), ("adb_feed", "hagezi"),
                              ("adb_hag_feed", "wildcard/tif.mini-onlydomains.txt")):
@@ -145,6 +150,9 @@ def main():
         managed.append((wifi / layer / name, Path(name)))
     managed.append((base / "package/network/services/hostapd/files/hostapd.uc",
                     Path("usr/share/hostap/hostapd.uc")))
+    managed.append((base / "package/network/services/dnsmasq/files/dnsmasq.init",
+                    Path("etc/init.d/dnsmasq")))
+    need((root / "usr/bin/setsid").is_file(), "DHCP retry needs setsid")
     for source, rel in managed:
         dest = root / rel
         need(dest.is_file() and not dest.is_symlink() and source.read_bytes() == dest.read_bytes()
@@ -210,7 +218,7 @@ def main():
         need(any(line.startswith(expected) and line.split()[-1].lstrip("*./") == path.name
                  for line in lines), "Image digest mismatch")
     print(f"Verified {len(versions)} installed packages, regional records and image checksums.")
-    print(f"Verified {len(managed)} runtime files and disabled mesh startup. Hardware checks are separate.")
+    print(f"Verified {len(managed)} runtime files and opt-in mesh defaults. Hardware checks are separate.")
 
 
 if __name__ == "__main__":

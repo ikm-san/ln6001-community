@@ -1,7 +1,6 @@
-# LN6001 Community Firmware
+# LN6001 OpenWrt Community Firmware
 
-**Version 261228** is the first release of Community Firmware, an independent
-OpenWrt build for the Linksys Velop WRT Pro 7 (LN6001).
+**Version 261230** is the latest independent Community build for the Linksys Velop WRT Pro 7 (LN6001 / MBE70WRT), based on OpenWrt SNAPSHOT (`30e256f721`).
 
 ## Installation and updates
 
@@ -12,8 +11,15 @@ Use **System → Backup / Flash Firmware** in LuCI.
 | First installation from stock Linksys firmware | `-factory.bin` | Off |
 | Community Firmware 261228 to a later release | The new release’s `-sysupgrade.bin` | On |
 
-[Version 261228](https://github.com/ikm-san/ln6001-community/releases/tag/261228)
-is the first release, so it includes only the factory image.
+To return to stock on LN6001-JP, use the [original Linksys 1.2.0.15 image](https://support.linksys.com/kb/article/6274-jp/)
+in LuCI on 261230. This clears Community settings.
+
+Multi-WAN (mwan3) is installed and disabled by default. Check its startup
+setting after upgrading if you use multiple WANs. Two-node wireless mesh
+is experimental on LN6001-JP. A new satellite listens for five minutes on
+first boot. Briefly press WPS on the main router only. See the
+[pairing guide](patches/files/community/README.md#pairing-two-ln6001-routers).
+
 See [ln6001-lab](https://github.com/ikm-san/ln6001-lab) for downloads and
 instructions in Japanese and English.
 

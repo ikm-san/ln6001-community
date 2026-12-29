@@ -1,5 +1,6 @@
-# Building LN6001 Community Firmware 261228
+# Building LN6001 OpenWrt Community Firmware 261230
 
+The 261230 release uses the tested build identifier `r0-30e256f-ble2-261230`.
 For installation, use the [installation and update guide](release/INSTALL.md).
 See the [test results](QUALIFICATION.md) for coverage and limitations.
 Both profiles include transparent proxy support. The full profile includes
@@ -7,7 +8,7 @@ Suricata IPS 0.2.3.
 
 ## Source and local inputs
 
-Start with [OpenWrt dad8b7a](https://github.com/openwrt/openwrt/commit/dad8b7a1014e362f79dc80c8f76438d6b224a28b)
+Start with [OpenWrt 30e256f](https://github.com/openwrt/openwrt/commit/30e256f721a7e7ffed75de6f1e62d9d33ccde2f2)
 and the changes in this tree. Use the standard OpenWrt build prerequisites on
 Linux. When using WSL, build on the Linux filesystem with only absolute
 Linux directories in PATH. Windows paths containing spaces can break the
@@ -84,7 +85,13 @@ dynamic DNS, multiple WANs, UPnP, IPsec and Tailscale. They also include
 WireGuard, OpenVPN, ZeroTier and network diagnostics. Configure only
 the services you use. Wi-Fi Segments can stage separate guest, IoT
 and work networks. Validate isolation with real clients on each network
-before relying on it. Mesh is opt-in.
+before relying on it. Two-node mesh is experimental and opt-in.
+
+The image includes mwan3 and its LuCI controls. Startup is disabled by
+default so a single WAN can establish IPv6 and MAP-E. For multiple WANs,
+configure the interfaces and policies first, then enable the service in
+**System → Startup**. After an upgrade, check the service state before
+relying on a custom multi-WAN setup.
 
 On new installations, Adblock is off with HaGeZi TIF Mini selected.
 The optional [TOFU Japanese filter](https://github.com/tofukko/filter)
@@ -214,6 +221,8 @@ make -j"${JOBS:-4}" world
 python3 -B community/verify.py
 python3 -B community/verify-images.py
 python3 -B community/test-mlo.py
+python3 -B community/test-mesh.py
+python3 -B community/test-dhcp-probe.py
 ./community/test-region
 ./community/test-clock
 python3 -B community/test-wps.py
@@ -267,72 +276,50 @@ Do not mix arbitrary snapshot packages or kernel modules with this build.
   radio applied it. Check the live SSID and reconnect a test client.
   Bluetooth onboarding and physical button operation need separate tests.
 
-### Two-node evaluation
+### Pairing two LN6001 routers
 
-The evaluation uses native Wi-Fi framing on ath12k. Keep the management
-LAN and WAN separate. Use an isolated bridge named `br-lab` on a network
-named `mesh09`. Allow only the intended peer, keep forwarding to other
-networks blocked and use disposable settings on a supervised RAM boot.
-Leave all factory channel and DFS protections active.
+This test is for two factory JP units with the three standard access points
+enabled. Keep prplMesh off. Use a wired management connection to each unit
+and finish any pending LuCI changes. Leave both LAN4 ports and the second
+router's WAN port empty. Use the factory Wi-Fi security settings or WPA3
+with required management frame protection. The lower bands also accept
+WPA2/WPA3 mixed mode with optional management frame protection.
 
-**Pairing.** Leave prplMesh off for the initial button test. Use one
-band at a time. The tested combinations were 2.4 GHz channel 1 at
-20 MHz and 5 GHz channel 36 at 80 MHz on factory JP units.
-
-| End | Settings on the isolated network |
-| --- | --- |
-| AP | WPA2-PSK/AES, `wps_pushbutton=1`, `multi_ap=3`, `multi_ap_profile=1`, `wds=1` and `wds_bridge=br-lab` |
-| Station | `mode=sta`, `encryption=wps`, `multi_ap=1`, `wds=1` and no initial key |
-
-The short WPS release event starts AP pairing. A release event after
-at least three seconds requests station pairing. Verify that the window
-closes, the station transitions to WPA2, the four-address interface is
-a bridge member and traffic reaches both endpoints. A station can
-receive a profile without forwarding if WDS is omitted. Do not use
-WPS on 6 GHz. Physical and Bluetooth onboarding remain separate tests.
-
-**Profile synchronization.** This profile accepts one visible 5 GHz
-WPA2-PSK/AES fronthaul in RAM. The controller and agent ran in separate
-roles on the paired 5 GHz link. Both used `bridge_iface=br-lab` in
-the RAM copy of `beerocks_agent.conf`. Keep the bridge isolated before
-starting either service. Check the live interface names on the device.
-
-1. On the controller, set `backhaul_wire_iface=br-lab` and use one
-   explicit 5 GHz fronthaul profile. Keep backhaul disabled in that
-   profile. Choose fresh test credentials for the profile.
-2. On the agent, keep the paired station as a bridge member. Use its
-   port as `backhaul_wire_iface` in static wired discovery mode. The
-   transport uses the existing link. It does not pair the station.
-3. Create a separate AP on the same radio and bridge. Set
-   `ln6001_sync=1` only on this AP. Match its `wlanN` name, live BSSID,
-   mandatory interface and prplMesh radio mapping. Remove unrelated
-   radio mappings for this single-radio trial. Set the agent's local
-   `ssid` and `key_passphrase` to the AP's current disposable values.
-   Empty values prevent the agent from loading its platform settings.
-4. Start the controller and agent, verify the new live SSID and join
-   from a test client. Check local and forwarded probes. A repeated
-   identical profile should leave the wireless settings and AP intact.
-
-Use no production credentials. This path does not update country,
-channel or backhaul credentials. It does not provide general-purpose
-mesh onboarding or synchronize all bands. Stop both services and
-discard the isolated configuration when finished.
-
-### Multi-link recovery trial
-
-The MLO trial is a separate, manually armed RAM experiment on factory JP
-units with prplMesh disabled. The isolated SAE four-address backhaul uses
-5 GHz channel 36 and 6 GHz PSC 37, both at 80 MHz. Client APs must already
-be running on the matching channels and isolated bridge. This experiment
-does not configure credentials, pair devices or replace normal DFS handling.
-It is inactive in a normal installation.
-
-For an already armed trial, run `sh /tmp/test-mlo-access` after copying
-`community/test-mlo-access` to that path in RAM on the secondary. This
-checks whether the live AP service user can recognize the trial and
-reject an unrelated channel. Monitor client association time, AP stops,
-both active links, local probes and forwarded traffic independently.
-Always check retained DFS exclusions after a separate recovery test.
+1. Place a freshly installed or factory-reset satellite next to the main
+   router in a private area. During its first five minutes, briefly press WPS
+   once on the **main router only**, or select **Pair** in **Status → Mesh**
+   on the main router. The satellite listens automatically. If the exchange
+   is interrupted, wait for pairing to stop and briefly press WPS again on
+   the main router only. Up to three join attempts share the original five
+   minutes. Cancellation or competing controllers end discovery. A normal reboot
+   or settings-preserving upgrade does not open another listening window.
+   Bluetooth discovery uses proximity and cannot verify device ownership.
+   Wi-Fi restarts after the exchange. A timeout does not start ordinary WPS.
+   For ordinary client WPS, hold the button for 3–8 seconds before pairing
+   or press it briefly once paired.
+2. Check the roles, the peer, both wireless links and **Applied** on both
+   pages. Confirm a wireless client on the satellite gets its address and
+   gateway from the controller. Its other LAN ports provide separate local
+   management access.
+3. Change Wi-Fi names and passwords on the controller. Allow the satellite
+   to reconnect before checking all three bands. Keep the private
+   backhaul settings unchanged. The paired profile uses 80 MHz channels
+   with primary channels 36 and 37 on 5 and 6 GHz respectively.
+4. To test Ethernet, connect LAN4 directly to LAN4 after pairing.
+   Check that both pages report Ethernet. Unplug the cable and check that
+   Wi-Fi takes over. The two paths must never forward at the same time.
+5. Restart one router at a time. Check recovery without another WPS
+   session. During an outage, check client association separately from
+   traffic to the controller. Connect a new client after recovery. Check
+   its DHCP lease and both IPv4 and IPv6 at a client MTU of 1500.
+   A client can stay associated while traffic
+   pauses. Do not use a DFS channel for this fixed-channel test.
+6. Restart the controller with a client on the satellite. Check the peer
+   identity and both backhaul links again, then verify traffic through the
+   controller. Restart the satellite and repeat the checks after it rejoins.
+7. To separate the routers, unplug LAN4 and select **Leave mesh** on each.
+   The controller keeps its Wi-Fi names and passwords. The satellite
+   returns to its own settings. Keep configuration backups private.
 
 ## A/B safeguards
 
@@ -361,8 +348,7 @@ local inputs or verifying their checksums conveys no redistribution grant.
 For a release, retain the matching source revisions, local changes, feed
 patches, build configuration and build instructions for the exact release.
 
-Include the matching Suricata source archive, patches,
-notices, configuration and build instructions with a full release.
+Link the [matching Suricata source](https://github.com/ikm-san/openwrt-suricata/releases/download/v0.2.3/matching-source.tar.gz) with the release. Retain patches, notices, configuration and build instructions.
 Keep the two separately supplied package versions and checksums paired
 with the release. The development profile can be built without
 the four Suricata packages.

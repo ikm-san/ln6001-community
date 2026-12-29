@@ -6,8 +6,8 @@ index da7cfa6..0ed9070 100644
  
  PKG_NAME:=wifi-scripts
  PKG_VERSION:=1.0
--PKG_RELEASE:=7
-+PKG_RELEASE:=9
+-PKG_RELEASE:=12
++PKG_RELEASE:=13
  PKG_LICENSE:=GPL-2.0
  
  PKG_MAINTAINER:=Felix Fietkau <nbd@nbd.name>
@@ -103,27 +103,26 @@ index da5d097..35301e8 100644
  			defaults = null;
  
 diff --git a/package/network/services/hostapd/Makefile b/package/network/services/hostapd/Makefile
-index 37cdf5a..867b65d 100644
+index 708271d..3c22653 100644
 --- a/package/network/services/hostapd/Makefile
 +++ b/package/network/services/hostapd/Makefile
 @@ -5,7 +5,7 @@
  include $(TOPDIR)/rules.mk
  
  PKG_NAME:=hostapd
--PKG_RELEASE:=5
-+PKG_RELEASE:=7
+-PKG_RELEASE:=6
++PKG_RELEASE:=9
  
  PKG_SOURCE_URL:=https://w1.fi/hostap.git
  PKG_SOURCE_PROTO:=git
 diff --git a/package/network/services/hostapd/files/hostapd.uc b/package/network/services/hostapd/files/hostapd.uc
-index ed9de14..07f4cc2 100644
 --- a/package/network/services/hostapd/files/hostapd.uc
 +++ b/package/network/services/hostapd/files/hostapd.uc
-@@ -5,6 +5,31 @@ import { wdev_remove, is_equal, vlist_new, phy_is_fullmac, phy_open, wdev_set_ra
+@@ -5,6 +5,35 @@
  
  let ubus = libubus.connect(null, 60);
  
-+// Only a supervised RAM trial can keep a fixed client BSS during a
++// Only a supervised mesh satellite can keep its fixed AP during a
 +// backhaul gap. Never start an AP, change channels or handle a DFS event.
 +function ln6001_hold_ap(config, iface, previous, args)
 +{
@@ -134,24 +133,28 @@ index ed9de14..07f4cc2 100644
 +	let name = config.bss[0].ifname;
 +	let fixed = name == 'front1' && config.radio.channel == 36 ? 5180 :
 +				name == 'front2' && config.radio.channel == 37 ? 6135 : 0;
-+	if (!fixed || previous != fixed || config.radio.frequency != fixed ||
-+		iface.state() != 'ENABLED')
++	// A newly enrolled AP can start after its station. In that case
++	// there is no previous event. Always check the running AP itself.
++	if (!fixed || (previous != null && previous != fixed) ||
++		config.radio.frequency != fixed || iface.state() != 'ENABLED' ||
++		iface.csa_in_progress() ||
++		iface.freq_running()?.frequency != fixed)
 +		return false;
 +
-+	let owner = trim(readfile('/var/run/ln6001-mlo-trial/owner') || '');
++	let owner = trim(readfile('/var/run/ln6001-mlo/owner') || '');
 +	return !!(match(owner, /^[1-9][0-9]*$/) &&
 +			trim(readfile('/tmp/sysinfo/board_name') || '') == 'linksys,ln6001' &&
 +			index(config.radio.data || [], 'country_code=JP') >= 0 &&
 +			index(split(readfile('/proc/' + owner + '/cmdline') || '', '\x00'),
-+					'/usr/libexec/ln6001-mlo-trial') >= 0 &&
-+			access('/sys/class/net/br-lab/brif/' + name) &&
-+			access('/sys/class/net/br-lab/brif/mlsta10'));
++					'/usr/libexec/ln6001-mlo') >= 0 &&
++			access('/sys/class/net/br-leaf/brif/' + name) &&
++			access('/sys/class/net/br-mesh/brif/mlsta10'));
 +}
 +
  function ex_handler(e)
  {
  	e = split(`${e}\n${e.stacktrace[0].context}`, '\n');
-@@ -2633,6 +2658,9 @@ let main_obj = {
+@@ -2633,6 +2662,9 @@
  			if (!iface)
  				return 0;
  

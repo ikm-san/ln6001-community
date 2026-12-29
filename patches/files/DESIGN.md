@@ -54,3 +54,20 @@ from the same listener. Filtering recent events must preserve pending edits.
 For Suricata status, align labels and values in plain rows with subtle
 horizontal separators. Keep radio inputs visible. Avoid decorative side
 stripes, status pills, inset accents and tinted selection tiles.
+
+Use the existing LuCI flash dialog for stock recovery. Name the stock version,
+state that settings are cleared and disable settings retention and forced recovery.
+
+## Mesh pairing
+
+Use a single short WPS press on the main router. Explain the five-minute
+first-boot window without instructing the user to press anything on the satellite.
+
+[Status > Mesh](package/ln6001-community/files/www/luci-static/resources/view/status/ln6001-mesh.js)
+shows the current role, observed bands and connected nodes in native LuCI
+tables. Clear stale data when a refresh fails. Never display credentials.
+Keep the status RPC read-only. Offer one action for the current state only
+when LuCI grants write access. Pair and Leave require a native confirmation
+that describes the Wi-Fi interruption. Keep Cancel pairing available during
+discovery. Preserve keyboard focus across polls. Check both languages on a
+phone, including failed reads and a change of state while a dialog is open.
