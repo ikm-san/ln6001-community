@@ -1,0 +1,154 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Sourced by ln6001-mesh. LAN2 is always local. Only the existing authenticated
+# uplink switch may attach a transport to the satellite's unnumbered bridge.
+leaf_ports_state() {
+    local flag
+    [ "$(cat "$saved/active" 2>/dev/null)" = satellite ] || { echo none; return; }
+    flag=$(uci -q get network.lnleafbr.ln6001_ports || :)
+    if [ -d /sys/class/net/br-lan/brif/lan2 ] && [ -d /sys/class/net/br-leaf/brif ]; then
+        if [ "$flag" = 1 ] && [ -d /sys/class/net/br-leaf/brif/lan1 ] &&
+           [ -d /sys/class/net/br-leaf/brif/lan3 ]; then
+            echo managed
+            return
+        fi
+        if [ -z "$flag" ] && [ -d /sys/class/net/br-lan/brif/lan1 ] &&
+           [ -d /sys/class/net/br-lan/brif/lan3 ]; then
+            echo local
+            return
+        fi
+    fi
+    echo unavailable
+}
+
+# Check live membership before forwarding, including while the old 261230
+# layout is in use. Neither a partial move nor a second uplink is safe.
+leaf_ports_safe() {
+    local dev uplink=0 clients=0
+    [ -d /sys/class/net/br-lan/brif/lan2 ] && [ -d /sys/class/net/br-leaf/brif ] || return 1
+    for dev in /sys/class/net/br-leaf/brif/*; do
+        [ -e "$dev" ] || continue
+        case "${dev##*/}" in
+            front0|front1|front2) ;;
+            lan1|lan3) clients=$((clients+1));;
+            mesh-wifi|mesh-eth)
+                [ "$uplink" = 0 ] || return 1
+                [ "${dev##*/}" != mesh-eth ] || [ "${slot:-1}" = 1 ] || return 1
+                uplink=1;;
+            *) return 1;;
+        esac
+    done
+    case "$(get network.lnleafbr.ln6001_ports):$clients" in :0|1:2) return 0;; esac
+    return 1
+}
+
+leaf_ports_idle() {
+    [ "$(cat /sys/class/net/lan1/carrier 2>/dev/null)" = 0 ] &&
+    [ "$(cat /sys/class/net/lan3/carrier 2>/dev/null)" = 0 ]
+}
+
+# Only claim the stock, untagged LAN. Never adopt a custom VLAN, extra device,
+# DHCP/RA scope or other attachment to the leaf. Leave unrelated settings alone.
+leaf_ports_stock() {
+    local cfg addr
+    [ "$(get 'network.@device[0].name')" = br-lan ] &&
+    [ "$(get 'network.@device[0].type')" = bridge ] &&
+    [ "$(get 'network.@device[0].ports')" = 'lan1 lan2 lan3' ] &&
+    [ "$(get network.lan.device)" = br-lan ] &&
+    [ "$(get network.lnwire.device)" = lan4 ] &&
+    [ "$(get network.lnleafbr.name)" = br-leaf ] &&
+    [ "$(get network.lnleafbr.type)" = bridge ] &&
+    [ "$(get network.lnleafbr.ipv6)" = 0 ] &&
+    [ "$(get network.lnleaf.device)" = br-leaf ] &&
+    [ "$(get network.lnleaf.proto)" = none ] &&
+    [ "$(get network.lnleaf.delegate)" = 0 ] &&
+    [ "$(get firewall.lnleaf.network)" = lnleaf ] &&
+    [ "$(get firewall.lnleaf.input):$(get firewall.lnleaf.forward):$(get firewall.lnleaf.output)" = REJECT:REJECT:REJECT ] &&
+    ! get network.lnleafbr.ports >/dev/null &&
+    ! get network.lnleafbr.ln6001_ports >/dev/null || return 1
+    addr=$(ip -o addr show dev br-leaf) && [ -z "$addr" ] || return 1
+    cfg=$(q show network && q show dhcp) || return 1
+    printf '%s\n' "$cfg" | awk -F= '
+        $1=="network.@device[0].ports" || $1=="network.@device[0].name" ||
+        $1=="network.lan.device" || $1=="network.lnleafbr.name" ||
+        $1=="network.lnleaf.device" {next}
+        /bridge-vlan|\.vlan_filtering=|lan[123]|br-lan[.:]|br-leaf/ {exit 1}
+        /^dhcp\./ && /lnleaf/ {exit 1}
+    '
+}
+
+leaf_uci() {
+    local path="$1"
+    shift
+    uci -q -c "$path" -C "$path" -t "$path/delta" "$@"
+}
+
+leaf_ports_clean() {
+    clean_uci && [ ! -e "$override/network" ] && [ ! -e "$override/firewall" ] &&
+    [ ! -e "$override/dhcp" ] && [ ! -e stopping ] && [ ! -e request ] &&
+    [ "$(cat "$saved/active" 2>/dev/null)" = satellite ]
+}
+
+# Run once after pairing has committed, or on resuming an existing pair. A
+# single atomic network replacement records both memberships and ownership.
+# Keep the enrollment hash unchanged so leave also preserves later LAN edits.
+leaf_ports_apply() {
+    local tmp="$1" file=/etc/config/network p
+    mkdir "$tmp/delta" && cp "$file" "$tmp/before" && cp "$tmp/before" "$tmp/network" || return 1
+    for p in lan1 lan3; do
+        leaf_uci "$tmp" del_list "network.@device[0].ports=$p" &&
+        leaf_uci "$tmp" add_list "network.lnleafbr.ports=$p" || return 1
+    done
+    leaf_uci "$tmp" set network.lnleafbr.ln6001_ports=1 &&
+    leaf_uci "$tmp" commit network &&
+    [ "$(leaf_uci "$tmp" get 'network.@device[0].ports')" = lan2 ] &&
+    [ "$(leaf_uci "$tmp" get network.lnleafbr.ports)" = 'lan1 lan3' ] || return 1
+    # Give link negotiation time to settle. Do not retry in the monitor loop.
+    for p in 1 2 3; do sleep 1; leaf_ports_idle || return 1; done
+    leaf_ports_clean && leaf_ports_stock && leaf_ports_safe &&
+    cmp -s "$tmp/before" "$file" && leaf_ports_idle && atomic "$tmp/network" "$file" || return 1
+    if ubus call network reload >/dev/null; then
+        for p in 1 2 3; do
+            if [ "$(leaf_ports_state)" = managed ] && leaf_ports_safe; then return 0; fi
+            sleep 1
+        done
+    fi
+    # Never put a newly connected client back on the standalone DHCP server
+    # or overwrite a concurrent edit. A partial state cannot pass allowed().
+    leaf_ports_clean && cmp -s "$tmp/network" "$file" && leaf_ports_idle &&
+    atomic "$tmp/before" "$file" && ubus call network reload >/dev/null
+}
+
+leaf_ports_start() {
+    local tmp
+    [ "$role" = satellite ] && leaf_ports_clean && [ "$(leaf_ports_state)" = local ] &&
+    leaf_ports_idle && leaf_ports_safe && leaf_ports_stock || return 0
+    tmp=$(mktemp -d "$dir/ports.XXXXXX") || return 0
+    leaf_ports_apply "$tmp" || :
+    rm -rf "$tmp" || :
+}
+
+leaf_ports_can_leave() {
+    [ "$(cat "$saved/active" 2>/dev/null)" = satellite ] || return 0
+    case "$(get network.lnleafbr.ln6001_ports):$(get network.lnleafbr.ports)" in
+        :) [ ! -e /sys/class/net/br-leaf/brif/lan1 ] && [ ! -e /sys/class/net/br-leaf/brif/lan3 ];;
+        '1:lan1 lan3') [ "$(get 'network.@device[0].ports')" = lan2 ] && leaf_ports_idle;;
+        *) return 1;;
+    esac
+}
+
+# In leave_pair's private restore copy, before removing the mesh sections
+# and appending LAN4. The live file stays unchanged until leave is committed.
+leaf_ports_restore() {
+    local tmp="$1" p
+    [ "$(cat "$saved/active" 2>/dev/null)" = satellite ] || return 0
+    leaf_ports_can_leave || return 1
+    [ "$(leaf_uci "$tmp" get network.lnleafbr.ln6001_ports)" = 1 ] || return 0
+    [ "$(leaf_uci "$tmp" get 'network.@device[0].name')" = br-lan ] &&
+    [ "$(leaf_uci "$tmp" get 'network.@device[0].ports')" = lan2 ] &&
+    [ "$(leaf_uci "$tmp" get network.lnleafbr.ports)" = 'lan1 lan3' ] &&
+    leaf_uci "$tmp" delete 'network.@device[0].ports' || return 1
+    for p in lan1 lan2 lan3; do
+        leaf_uci "$tmp" add_list "network.@device[0].ports=$p" || return 1
+    done
+}

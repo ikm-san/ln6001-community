@@ -1,0 +1,267 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Slot 1 retains the original pair and LAN4. Each additional leaf has its
+# own BLE session, peer record, MLD, VLAN, namespace and profile service.
+adding=
+add_job=
+add_reason=
+add_until=0
+members=
+server2=
+server3=
+
+next_slot() {
+    local i
+    for i in 2 3; do
+        if [ ! -e "$saved/node$i" ] && [ ! -e "node$i" ] &&
+            [ ! -e /sys/class/net/mesh-wifi$i ] &&
+            [ ! -e "/var/run/netns/lnradio$i" ]; then echo "$i"; return 0; fi
+    done
+    return 1
+}
+# Queue only. The forwarding loop owns all changes to the live topology.
+request_member() {
+    [ "$(cat "$saved/active" 2>/dev/null)" = controller ] &&
+        running && [ ! -e stopping ] && [ ! -e request ] || return 1
+    case "$1" in
+        add)
+            [ ! -e add ] && clean_uci && next_slot >/dev/null &&
+                rm -f cancel-add && : >add;;
+        cancel-add) [ -f add ] && [ ! -s add ] && touch cancel-add;;
+        *) return 1;;
+    esac
+}
+# Only the fresh satellite receives the group SAE credentials. The pairing
+# secret (profile authentication) stays unique to the pair.
+parse_invite() {
+    [ "${#1}" = 78 ] || return 1
+    printf '%s\n' "$1" | grep -Eq '^[23][0-9a-f]{60}02(:[0-9a-f]{2}){5}$' || return 1
+    slot=$(printf '%s' "$1" | cut -c1)
+    suffix=$(printf '%s' "$1" | cut -c2-13)
+    group_key=$(printf '%s' "$1" | cut -c14-61)
+    printf '%s\n' "$1" | cut -c62-78 >join.mld
+    radio_pin=$dir/join.mld
+}
+# Both peers can compute the additional leaf's stable, locally administered
+# MLD before association. Its last five octets are from the fresh session.
+member_address() {
+    printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{60}$' || return 1
+    printf '%s\n' "$1" | cut -c51-60 | sed 's/../:&/g;s/^/02/'
+}
+stop_member() {
+    local slot="$1" radio_ns="lnradio$1" radio_dev="mesh-wifi$1" radio_owner="owns-radio$1" pid=
+    case "$slot" in
+        2) pid=$server2; server2=;;
+        3) pid=$server3; server3=;;
+        *) return 1;;
+    esac
+    if [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null || :
+        wait "$pid" 2>/dev/null || :
+    fi
+    radio_drop
+}
+end_add() {
+    if [ -n "$add_job" ]; then
+        kill "$add_job" 2>/dev/null || :
+        wait "$add_job" 2>/dev/null || :
+    fi
+    if [ -n "$adding" ] && [ ! -e "$saved/node$adding" ]; then
+        stop_member "$adding" || :
+        rm -rf "node$adding" "$saved/node$adding.new"
+    fi
+    add_job=
+    adding=
+    add_reason=$1
+    rm -f invitation joined cancel-add add
+}
+group_drop() {
+    end_add ""
+    stop_member 2 || :
+    stop_member 3 || :
+    members=
+}
+begin_add() {
+    local ssid key address
+    [ "$role" = controller ] && clean_uci && regional && fronts_up && [ -s profile ] || return 1
+    adding=$(next_slot) || return 1
+    ssid=$(get wireless.lnback.ssid) && key=$(get wireless.lnback.key) &&
+        address=$(get wireless.lnback.macaddr) || return 1
+    echo "$ssid" | grep -Eq '^LNlink-[0-9a-f]{12}$' &&
+        echo "$key" | grep -Eq '^[0-9a-f]{48}$' &&
+        echo "$address" | grep -Eq '^02(:[0-9a-f]{2}){5}$' || return 1
+    printf '%s%s%s%s' "$adding" "${ssid#LNlink-}" "$key" "$address" >invitation || return 1
+    /usr/libexec/ln6001-ble add <invitation >joined 2>/dev/null &
+    add_job=$!
+    add_until=$((now+155))
+    add_reason=
+}
+poll_add() {
+    local result=0 target material addr recipient
+    [ -e add ] || return 0
+    if [ -e cancel-add ]; then end_add ""; return 0; fi
+    if [ -z "$adding" ]; then begin_add || end_add busy; return 0; fi
+    if [ "$now" -ge "$add_until" ]; then end_add timeout; return 0; fi
+    [ -n "$add_job" ] || return 0
+    if kill -0 "$add_job" 2>/dev/null; then return 0; fi
+    wait "$add_job" || result=$?
+    add_job=
+    rm -f invitation
+    case "$result" in
+        0) ;;
+        2) end_add timeout; return 0;;
+        3) end_add overlap; return 0;;
+        *) end_add failed; return 0;;
+    esac
+    recipient="node$adding"
+    if ! read -r target material <joined || [ "$target" != controller ] ||
+        ! addr=$(member_address "$material") ||
+        grep -qsFx "$addr" "$saved/mld" "$saved"/node[23]/mld ||
+        [ "$addr" = "$(get wireless.lnback.macaddr)" ] ||
+        ! mkdir "$recipient"; then
+        end_add invalid
+        return 0
+    fi
+    printf '%s' "$material" | cut -c1-48 | tr -d '\n' >"$recipient/secret"
+    echo "$addr" >"$recipient/mld"
+    rm -f joined
+    add_until=$((now+145))
+}
+# Actions use the same lock in ln6001-mesh. A nonempty request marks
+# the point after which Cancel must return busy. Keep it until cleanup
+# so a new addition cannot race the final rename or its acknowledgement.
+seal_add() (
+    exec 9>"$dir/action"
+    flock -n 9 || exit 1
+    [ -f add ] && [ ! -s add ] && [ ! -e cancel-add ] && [ ! -e stopping ] &&
+        echo saving >add
+)
+save_member() {
+    local target="$saved/$1"
+    [ ! -e "$target" ] && [ ! -e cancel-add ] && [ ! -e stopping ] &&
+        [ "$(wc -c <"$1/peer")" = 44 ] && [ "$(wc -c <"$1/secret")" = 48 ] &&
+        mkdir "$target.new" &&
+        cp "$1/peer" "$1/secret" "$1/mld" "$target.new/" &&
+        sync && seal_add && mv "$target.new" "$target" && sync && touch "$1/registered"
+}
+load_members() {
+    local p
+    for p in node2 node3; do
+        rm -rf "$saved/$p.new"
+        [ -d "$saved/$p" ] || continue
+        if [ "$(wc -c <"$saved/$p/secret")" = 48 ] &&
+           [ "$(wc -c <"$saved/$p/peer")" = 44 ] &&
+           grep -Eq '^02(:[0-9a-f]{2}){5}$' "$saved/$p/mld" &&
+           mkdir -p "$p" && cp "$saved/$p/mld" "$saved/$p/peer" "$saved/$p/secret" "$p/"; then
+            touch "$p/registered"
+        else
+            add_reason=invalid
+            rm -rf "$p"
+        fi
+    done
+}
+# Session directories are private and slot names are fixed. A controller
+# never accepts an unsolicited WDS peer as the replacement for a missing one.
+member_path() {
+    local slot="$1" node="node$1" radio_ns="lnradio$1" radio_dev="mesh-wifi$1"
+    local radio_pin="$dir/node$1/mld" radio_owner="owns-radio$1"
+    local mac='' links='' transport=none peers='' wired=0 pid=''
+    observe "$radio_pin" || return 1
+    if [ -z "$links" ]; then stop_member "$slot"; return 0; fi
+    radio_path || return 1
+    if [ -s profile ]; then
+        if ! cmp -s "$node/profile" profile; then
+            atomic profile "$node/profile" || return 1
+            rm -f "$node/confirmed"
+        fi
+    else
+        rm -f "$node/profile" "$node/confirmed"
+    fi
+    [ "$slot" = 2 ] && pid=$server2 || pid=$server3
+    if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null ||
+        [ "$(readlink "/proc/$pid/ns/net")" != "net:[$(stat -Lc %i "/var/run/netns/$radio_ns")]" ]; then
+        if [ -n "$pid" ]; then
+            kill "$pid" 2>/dev/null || :
+            wait "$pid" 2>/dev/null || :
+        fi
+        ip netns exec "$radio_ns" "$tool" serve "$node" <"$node/secret" &
+        pid=$!
+        if [ "$slot" = 2 ]; then server2=$pid; else server3=$pid; fi
+    fi
+    if cmp -s profile "$node/confirmed"; then
+        if [ "$adding" = "$slot" ]; then
+            if ! save_member "$node"; then
+                if [ -e cancel-add ]; then end_add ""; else end_add failed; fi
+                return 0
+            fi
+            end_add ""
+        fi
+        member_sync=applied
+    fi
+    [ -e "$saved/$node/mld" ] || return 0
+    set_path || return 1
+    member_links=$links
+    member_peers=$peers
+    [ -n "$member_peers" ] || member_peers="{\"address\":\"$mac\",\"signal\":null}"
+}
+group_poll() {
+    local n member_links member_peers member_sync
+    members=
+    [ "$role" = controller ] && [ -f "$saved/active" ] || return 0
+    poll_add
+    for n in 2 3; do
+        [ -s "node$n/mld" ] || continue
+        member_links=
+        member_peers=
+        member_sync=pending
+        if ! member_path "$n"; then
+            stop_member "$n" || :
+            member_sync=error
+        fi
+        [ -f "$saved/node$n/mld" ] || continue
+        members="$members,{\"slot\":$n,\"links\":[$member_links],\"peers\":[$member_peers],\"sync\":\"$member_sync\"}"
+    done
+}
+# Neighbor lists travel within the existing authenticated profile sessions.
+# A report from a disconnected peer expires even when the profile is unchanged.
+neighbor_exchange() {
+    local p other part count age roam_snapshot
+    roam_snapshot=$(roam_local) || return 1
+    printf '%s\n' "$roam_snapshot" >next.nr && mv next.nr local.nr || return 1
+    if [ "$role" = satellite ]; then
+        set --
+        if [ "$transport" != none ] && [ "$sync" = applied ] &&
+            transfer_profile neighbors >received.nr; then
+            count=$(wc -l <received.nr)
+            case "$count" in
+                3|6|9)
+                    for part in 1 4 7; do
+                        [ "$part" -le "$count" ] || break
+                        sed -n "$part,$((part+2))p" received.nr >"band$part.nr"
+                        roam_valid "band$part.nr" || return 1
+                        set -- "$@" "band$part.nr"
+                    done;;
+            esac
+        fi
+        clean_uci && roam_neighbors "$@"
+        return
+    fi
+    set --
+    for p in . node2 node3; do
+        [ -f "$p/peer.nr" ] || continue
+        age=$(( $(date +%s) - $(stat -c %Y "$p/peer.nr") ))
+        if [ "$age" -ge 0 ] && [ "$age" -lt 90 ] && cmp -s profile "$p/confirmed" &&
+            cp "$p/peer.nr" "$p/verified.nr" && roam_valid "$p/verified.nr"; then
+            set -- "$@" "$p/verified.nr"
+        fi
+    done
+    for p in . node2 node3; do
+        [ -d "$p" ] || continue
+        cp local.nr "$p/out.nr" || return 1
+        for other in "$@"; do
+            [ "$other" = "$p/verified.nr" ] || cat "$other" >>"$p/out.nr" || return 1
+        done
+        mv "$p/out.nr" "$p/reports" || return 1
+    done
+    roam_neighbors "$@"
+}

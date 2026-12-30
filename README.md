@@ -1,6 +1,6 @@
 # LN6001 OpenWrt Community Firmware
 
-**Version 261230** is the latest independent Community build for the Linksys Velop WRT Pro 7 (LN6001 / MBE70WRT), based on OpenWrt SNAPSHOT (`30e256f721`).
+**Version 261231** is the latest independent Community build for the Linksys Velop WRT Pro 7 (LN6001 / MBE70WRT), based on OpenWrt SNAPSHOT (`30e256f721`).
 
 ## Installation and updates
 
@@ -9,16 +9,27 @@ Use **System → Backup / Flash Firmware** in LuCI.
 | Starting point | Image | Keep settings |
 | --- | --- | --- |
 | First installation from stock Linksys firmware | `-factory.bin` | Off |
-| Community Firmware 261228 to a later release | The new release’s `-sysupgrade.bin` | On |
+| Community Firmware 261228 or 261230 | The new release’s `-sysupgrade.bin` | On |
 
 To return to stock on LN6001-JP, use the [original Linksys 1.2.0.15 image](https://support.linksys.com/kb/article/6274-jp/)
-in LuCI on 261230. This clears Community settings.
+in LuCI on 261230 or later. This clears Community settings.
 
-Multi-WAN (mwan3) is installed and disabled by default. Check its startup
-setting after upgrading if you use multiple WANs. On LN6001-JP, you can pair two routers
-over Bluetooth. A new satellite listens for five minutes on first boot.
-Briefly press WPS on the main router only. See the
-[pairing guide](patches/files/community/README.md#pairing-two-ln6001-routers).
+## What changed in 261231
+
+- **SQM with CAKE** is available under **Network → SQM QoS**. Check the WAN
+  interface and enter download and upload rates in kbit/s on the main router
+  before enabling it. SQM and Multi-WAN (mwan3) are off by default.
+- **Mesh on LN6001-JP** supports up to three satellites and 802.11k/v/r.
+  For the first satellite, briefly press WPS once on the main router.
+  For additional satellites, select **Add satellite** in **Status → Mesh**.
+  See the [pairing guide](patches/files/community/README.md#pairing-ln6001-routers).
+- **Satellite ports** now support wired clients on LAN1 and LAN3 when
+  **Status → Mesh** lists them as client ports. LAN2 remains available
+  for management. LAN4 is for backhaul to the first satellite only.
+
+For a paired system, unplug LAN1 and LAN3 on the satellite before updating.
+Use LAN2 to update the satellite first, then update the main router once the
+satellite reconnects. Keep settings on both routers.
 
 See [ln6001-lab](https://github.com/ikm-san/ln6001-lab) for downloads and
 instructions in Japanese and English.

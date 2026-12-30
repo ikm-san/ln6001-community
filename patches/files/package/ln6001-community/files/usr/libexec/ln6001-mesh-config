@@ -151,7 +151,8 @@ release_port() {
     done
 }
 purge_session() {
-    rm -rf original delta
+    rm -rf original delta node2 node3
+    rm -f join.mld leaf.mld invitation joined add cancel-add *.nr reports
     rm -f ble-result private peer public profile confirmed frame addresses affiliates sent-* incoming secret status next check previous pending current before candidate
     rm -f request owner
 }
@@ -234,12 +235,23 @@ set firewall.lnprofile.target=ACCEPT
 EOF
     fi
     wire_config
+    if [ "$slot" != 1 ]; then
+        # Additional leaves use per-peer control in their private VLAN.
+        # Avoid a duplicate 192.0.2.2 or LAN4 address on the shared radio.
+        q set network.lnmesh.proto=none
+        q delete network.lnmesh.ipaddr
+        q delete network.lnmesh.netmask
+        q set network.lnwire.proto=none
+        q delete network.lnwire.ipaddr
+        q delete network.lnwire.netmask
+        q delete firewall.lnhandshake
+    fi
     q commit firewall
     q commit network
     refresh
     for _ in $(seq 1 12); do
         if [ -d /sys/class/net/br-mesh/bridge ] &&
-           ip -4 -o addr show dev br-mesh | grep -qF " $addr/30 "; then return 0; fi
+           { [ "$slot" != 1 ] || ip -4 -o addr show dev br-mesh | grep -qF " $addr/30 "; }; then return 0; fi
         sleep 1
     done
     return 1
@@ -258,6 +270,7 @@ save_pair() {
     cp -R original "$saved.new/"
     [ "$(wc -c <peer)" -eq 44 ]
     cp secret private public peer "$saved.new/"
+    if [ "$slot" != 1 ]; then echo "$slot" >"$saved.new/slot"; fi
     printf '%s\n' "$mac" >"$saved.new/mld"
     if [ "$role" = satellite ]; then cp affiliates "$saved.new/"; fi
     echo "$role" >"$saved.new/pending"
@@ -291,6 +304,7 @@ restore() {
 }
 restore_radio() {
     local field value
+    roam_restore "$tmp" || return 1
     uci -q -c "$tmp" -t "$tmp/delta" delete wireless.lnback
     for field in radio1.channel radio2.channel radio1.htmode radio2.htmode \
             default_radio0.ifname default_radio1.ifname default_radio2.ifname; do
@@ -315,6 +329,7 @@ leave_pair() {
         else
             # Keep controller SSID/password edits and unrelated LAN/WAN changes.
             cp "/etc/config/$f" "$tmp/$f"
+            if [ "$f" = network ]; then leaf_ports_restore "$tmp" || return 1; fi
             if [ "$f" = wireless ]; then
                 restore_radio
                 continue
@@ -330,7 +345,7 @@ leave_pair() {
         fi
     done
     sync
-    port_free || return 1
+    port_free && leaf_ports_can_leave || return 1
     mv "$saved/active" "$saved/leaving"
     sync
     restore
@@ -365,7 +380,7 @@ set_profile() {
             printf "set %s.encryption=%s\nset %s.ieee80211w=%s\nset %s.disabled=0\n" "$a" "$enc" "$a" "$pmf" "$a"
         done
     } <"$1" | q batch >/dev/null || return 1
-    snapshot >check && cmp -s check "$1" && q commit wireless && wifi reload
+    roam_stage && snapshot >check && cmp -s check "$1" && q commit wireless && wifi reload
 }
 
 # Active pairs try updates in tmpfs. An interrupted reload leaves the
@@ -393,7 +408,7 @@ apply_profile() {
         if set_profile incoming; then
             for _ in $(seq 1 25); do
                 sleep 2
-                if fronts_up; then ready=1; break; fi
+                if fronts_up && roam_ready; then ready=1; break; fi
             done
         fi
         if [ "$ready" != 1 ] || ! clean_uci || ! snapshot >check || ! cmp -s incoming check; then

@@ -73,6 +73,7 @@ def main():
         kmod-ath11k-ahb kmod-ath12k wpad-mbedtls wireless-regdb uboot-envtools
         kmod-fs-f2fs map ds-lite firewall4 kmod-gpio-button-hotplug""".split()
     required += """adblock luci-app-adblock luci-app-ddns luci-app-mwan3 mwan3
+        sqm-scripts luci-app-sqm luci-i18n-sqm-ja kmod-sched-cake kmod-ifb tc-tiny
         luci-app-upnp miniupnpd-nftables simple-captive-portal
         luci-app-ln6001-segments luci-i18n-ln6001-segments-ja
         wireguard-tools kmod-wireguard luci-proto-wireguard openvpn-openssl
@@ -103,6 +104,16 @@ def main():
     need((root / "etc/init.d/mwan3").is_file() and
          not list((root / "etc/rc.d").glob("S*mwan3")),
          "mwan3 must be installed and disabled by default")
+    sqm = (root / "etc/config/sqm").read_text()
+    for option, expected in (("enabled", "0"), ("interface", "eth1"), ("qdisc", "cake"),
+                             ("script", "piece_of_cake.qos")):
+        values = re.findall(rf"^\s*option\s+{option}\s+'([^']*)'", sqm, re.M)
+        need(values == [expected], f"Unexpected SQM example for {option}")
+    need((root / "usr/lib/sqm/piece_of_cake.qos").is_file() and
+         (root / "etc/uci-defaults/97-ln6001-sqm").is_file() and
+         (root / "www/luci-static/resources/view/network/sqm.js").is_file() and
+         list((root / "etc/rc.d").glob("S*sqm")),
+         "SQM must expose CAKE in LuCI without enabling a queue")
     adblock = (root / "etc/config/adblock").read_text()
     for option, expected in (("adb_enabled", "0"), ("adb_feed", "hagezi"),
                              ("adb_hag_feed", "wildcard/tif.mini-onlydomains.txt")):

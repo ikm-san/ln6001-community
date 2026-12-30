@@ -79,7 +79,7 @@ that directory for repeated make commands. To regenerate, move the
 old generated directory aside first and preserve any local work.
 
 Run `./patches/prepare --check` to compare a temporary reconstruction
-with the 261230 reference, even when a build already exists. The fingerprints
+with the 261231 release reference, even when a build already exists. The fingerprints
 cover relative paths, file contents, executable flags and symlink targets.
 The check does not download packages, compile or change an existing build.
 
@@ -91,7 +91,7 @@ Make persistent changes here, since edits inside the generated tree will
 not carry into a new build. Review the base fingerprint on an upstream
 rebase and record a new candidate fingerprint only after qualification.
 
-## Stock recovery in 261230
+## Stock recovery since 261230
 
 [`10040-ln6001-community-ab-stock-recovery.patch`](10040-ln6001-community-ab-stock-recovery.patch) owns the boot and upgrade handlers and firmware validation. The image recipe in 10030 stays independent of Community recovery.
 

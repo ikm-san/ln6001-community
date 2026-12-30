@@ -4,6 +4,12 @@
 # the authenticated tunnel can become a bridge port, and only one at a time.
 port=lan4
 wire_server=
+# Only the primary pair owns LAN4. Other satellites have a separate VLAN,
+# forwarding device and profile socket on the same wireless backhaul.
+slot=1
+radio_ns=lnradio
+radio_dev=mesh-wifi
+radio_owner=owns-radio
 wired=0
 probes=0
 wire_addresses() {
@@ -100,6 +106,7 @@ wire_test() {
     nft list chain inet fw4 forward_lnwire | grep -q reject
 }
 wire_poll() {
+    [ "$slot" = 1 ] || return 0
     if ! wire_test; then
         [ ! -e owns-wire ] || wire_drop
         return 0
@@ -131,7 +138,13 @@ wire_status() {
     fi
 }
 transfer_profile() {
-    if [ "$wired" = 1 ]; then wired_cmd "$tool" "$1" wired <secret; else "$tool" "$1" <secret; fi
+    if [ "$wired" = 1 ]; then
+        wired_cmd "$tool" "$1" wired <secret
+    elif [ "$slot" = 1 ]; then
+        "$tool" "$1" <secret
+    else
+        ip netns exec "$radio_ns" "$tool" "$1" radio <secret
+    fi
 }
 # Use a stable LAN port on the controller. Exchanging ports directly on
 # br-lan restarts RSTP learning on every cutover. The private switch below
@@ -153,52 +166,86 @@ lan_port() {
 # DHCP and IPv6 discovery. Carry whole client frames to the pinned peer.
 # Keep the transport socket and addresses out of the router namespace.
 radio_drop() {
-    [ -e owns-radio ] || return 0
-    echo 0 >owns-radio
-    if [ -e /sys/class/net/mesh-wifi ]; then
-        ip link set mesh-wifi nomaster 2>/dev/null || :
-        ip link set mesh-wifi down 2>/dev/null || :
-        ip link del mesh-wifi 2>/dev/null || :
+    [ -e "$radio_owner" ] || return 0
+    echo 0 >"$radio_owner"
+    if [ -e "/sys/class/net/$radio_dev" ]; then
+        ip link set "$radio_dev" nomaster 2>/dev/null || :
+        ip link set "$radio_dev" down 2>/dev/null || :
+        ip link del "$radio_dev" 2>/dev/null || :
     fi
-    if [ -e /var/run/netns/lnradio ]; then
-        ip -n lnradio link del lnframe 2>/dev/null || :
-        ip netns del lnradio 2>/dev/null || :
+    if [ -e "/var/run/netns/$radio_ns" ]; then
+        ip -n "$radio_ns" link del lnframe 2>/dev/null || :
+        ip netns del "$radio_ns" 2>/dev/null || :
     fi
-    [ ! -e /sys/class/net/mesh-wifi ] && [ ! -e /var/run/netns/lnradio ] || return 1
-    rm -f owns-radio
+    [ ! -e "/sys/class/net/$radio_dev" ] && [ ! -e "/var/run/netns/$radio_ns" ] || return 1
+    rm -f "$radio_owner"
+}
+# Keep even an unexpected VLAN from reaching the local IP stack. Addresses
+# come from the validated enrollment. The two original peers keep their
+# existing profile path on br-mesh.
+radio_filter() {
+    [ "$slot" != 1 ] || return 0
+    echo "$mac" | grep -Eq '^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$' || return 1
+    local control_port=dport
+    [ "$role" != satellite ] || control_port=sport
+    ip netns exec "$radio_ns" nft -f - <<EOF
+table netdev peer {
+    chain ingress {
+        type filter hook ingress device "lnframe" priority 0; policy drop;
+        ether saddr $mac ip saddr $1 ip daddr $2 udp dport 49764 accept
+        ether saddr $mac ip saddr $1 ip daddr $2 tcp $control_port 49761 accept
+    }
+}
+EOF
 }
 radio_path() {
-    local here=169.254.240.13 there=169.254.240.14 dev index
+    local here=169.254.240.13 there=169.254.240.14 dev index vni frame
+    case "$slot" in 1|2|3) vni=$((1631+slot));; *) return 1;; esac
     if [ "$role" = satellite ]; then here=169.254.240.14; there=169.254.240.13; fi
-    [ "$mac" = "$(cat "$saved/mld")" ] &&
+    [ "$mac" = "$(cat "${radio_pin:-$saved/mld}")" ] &&
         [ "$(cat /sys/class/net/br-mesh/address)" = "$(get wireless.lnback.macaddr)" ] || return 1
-    # A WDS peer port is created again on each association. Allow room for
-    # the outer headers on the private ports only, never on a client AP.
-    for dev in /sys/class/net/br-mesh/brif/* /sys/class/net/br-mesh; do
+    # Pin the private bridge before raising any WDS port. Otherwise Linux
+    # inherits the lowest port MTU and a new station at 1500 shrinks every
+    # existing VLAN. An equal MTU request is a no-op, so also pin a bridge
+    # already at 1560 by inheritance before creating its first tunnel.
+    for dev in /sys/class/net/br-mesh/brif/*; do
+        case "${dev##*/}" in mlap10|mlap10.sta[0-9]*|mlsta10) ;; *) return 1;; esac
+    done
+    if [ ! -e owns-radio ] && [ ! -e owns-radio2 ] && [ ! -e owns-radio3 ] &&
+        [ "$(cat /sys/class/net/br-mesh/mtu)" = 1560 ]; then
+        ip link set br-mesh mtu 1500 || return 1
+    fi
+    for dev in /sys/class/net/br-mesh /sys/class/net/br-mesh/brif/*; do
         dev=${dev##*/}
         case "$dev" in mlap10|mlap10.sta[0-9]*|mlsta10|br-mesh) ;; *) return 1;; esac
         [ "$(cat "/sys/class/net/$dev/mtu")" = 1560 ] || ip link set "$dev" mtu 1560 || return 1
     done
     index=$(cat /sys/class/net/br-mesh/ifindex) || return 1
-    if [ -e owns-radio ]; then
-        if [ "$(cat owns-radio)" = "$index" ] && [ -e /sys/class/net/mesh-wifi ] &&
-            ip -n lnradio link show dev lnframe >/dev/null 2>&1; then return 0; fi
+    if [ -e "$radio_owner" ]; then
+        if [ "$(cat "$radio_owner")" = "$index" ] && [ -e "/sys/class/net/$radio_dev" ] &&
+            frame=$(ip -n "$radio_ns" link show dev lnframe 2>/dev/null); then
+            # Raising the parent again does not restore a clamped VLAN.
+            case "$frame" in *" mtu 1560 "*) return 0;; esac
+            ip -n "$radio_ns" link set lnframe mtu 1560
+            return
+        fi
         radio_drop || return 1
     fi
-    [ ! -e /sys/class/net/mesh-wifi ] && [ ! -e /sys/class/net/lnframe ] &&
-        [ ! -e /var/run/netns/lnradio ] || return 1
-    ip netns add lnradio || return 1
-    echo "$index" >owns-radio
-    ip link add link br-mesh name lnframe netns lnradio type vlan id 1632 &&
-    ip -n lnradio link set lo up &&
-    ip -n lnradio addr add "$here/30" dev lnframe &&
-    ip -n lnradio link set lnframe mtu 1560 up &&
-    ip -n lnradio neigh replace "$there" lladdr "$mac" nud permanent dev lnframe &&
-    ip -n lnradio link add mesh-wifi type vxlan id 1632 dev lnframe local "$here" \
+    [ ! -e "/sys/class/net/$radio_dev" ] && [ ! -e /sys/class/net/lnframe ] &&
+        [ ! -e "/var/run/netns/$radio_ns" ] || return 1
+    ip netns add "$radio_ns" || return 1
+    echo "$index" >"$radio_owner"
+    ip link add link br-mesh name lnframe netns "$radio_ns" type vlan id "$vni" &&
+    ip -n "$radio_ns" link set lo up &&
+    ip -n "$radio_ns" addr add "$here/30" dev lnframe &&
+    ip -n "$radio_ns" link set lnframe mtu 1560 up &&
+    ip -n "$radio_ns" neigh replace "$there" lladdr "$mac" nud permanent dev lnframe &&
+    radio_filter "$there" "$here" &&
+    ip -n "$radio_ns" link add "$radio_dev" type vxlan id "$vni" dev lnframe local "$here" \
         remote "$there" dstport 49764 nolearning &&
-    ip -n lnradio link set mesh-wifi mtu 1500 &&
-    ip -n lnradio link set mesh-wifi netns 1 &&
-    echo 1 >/proc/sys/net/ipv6/conf/mesh-wifi/disable_ipv6
+    ip -n "$radio_ns" link set "$radio_dev" mtu 1500 &&
+    ip -n "$radio_ns" link set "$radio_dev" netns 1 &&
+    echo 1 >/proc/sys/net/ipv6/conf/$radio_dev/disable_ipv6
 }
 set_path() {
     local bridge=br-leaf
@@ -206,14 +253,18 @@ set_path() {
         lan_port || return 1
         bridge=br-uplink
     fi
-    local target=mesh-wifi old=mesh-eth
+    local target=$radio_dev old=mesh-eth
     if [ "$wired" = 1 ]; then target=mesh-eth; old=mesh-wifi; fi
-    if [ -e "/sys/class/net/$bridge/brif/$old" ]; then
-        ip link set dev "$old" nomaster || return 1
-        ip link set dev "$old" down || return 1
+    # Only the first peer and the satellite's own local switch can
+    # exchange the wireless and wired ports.
+    if [ "$role" != controller ] || [ "$slot" = 1 ]; then
+        if [ -e "/sys/class/net/$bridge/brif/$old" ]; then
+            ip link set dev "$old" nomaster || return 1
+            ip link set dev "$old" down || return 1
+        fi
+        [ ! -e "/sys/class/net/$bridge/brif/$old" ] || return 1
     fi
-    [ ! -e "/sys/class/net/$bridge/brif/$old" ] || return 1
-    if [ "$target" = mesh-wifi ]; then
+    if [ "$target" = "$radio_dev" ]; then
         if [ -z "$links" ]; then
             radio_drop || return 1
             return 0
@@ -228,6 +279,7 @@ set_path() {
 }
 drop_paths() {
     wire_drop
+    if command -v group_drop >/dev/null; then group_drop; fi
     if [ -f owns-port ]; then
         ip link del mesh-lan 2>/dev/null || :
         ip link del br-uplink 2>/dev/null || :

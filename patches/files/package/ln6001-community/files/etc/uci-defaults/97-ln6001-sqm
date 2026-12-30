@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Point only the untouched, disabled SQM example at the LN6001 WAN port.
+[ "$(cat /tmp/sysinfo/board_name)" = linksys,ln6001 ] || exit 0
+cmp -s /rom/etc/config/sqm /etc/config/sqm || exit 0
+[ -z "$(uci -q changes sqm)" ] || exit 0
+[ "$(uci -q get sqm.eth1.enabled)" = 0 ] || exit 0
+[ "$(uci -q get sqm.eth1.interface)" = eth1 ] || exit 0
+uci set sqm.eth1.interface=wan

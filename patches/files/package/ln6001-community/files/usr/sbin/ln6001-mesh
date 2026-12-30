@@ -1,11 +1,14 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Two-node Community mesh. Only a clean first boot can listen for a controller.
+# Community mesh. Only a clean first boot can listen for a controller.
 set -eu
 umask 077
 export LC_ALL=C
 . /usr/libexec/ln6001-mesh-config
 . /usr/libexec/ln6001-mesh-wire
+. /usr/libexec/ln6001-mesh-group
+. /usr/libexec/ln6001-mesh-ports
+. /usr/libexec/ln6001-mesh-roam
 tool=/usr/libexec/ln6001-profile
 service=/etc/init.d/ln6001-mesh
 role=off
@@ -19,8 +22,21 @@ server=
 pairer=
 progress() { echo "$1" >phase; }
 status() {
-    printf '{"role":"%s","state":"%s","transport":"%s","links":[%s],"peers":[%s],"sync":"%s","reason":"%s"}\n' \
-        "$role" "$1" "$transport" "$links" "$peers" "$sync" "${2:-}" >next
+    local seats="" ports=none extra=idle capacity=false
+    if [ "$role" = controller ] && [ -f "$saved/active" ] && [ "$1" != error ]; then
+        seats="{\"slot\":1,\"links\":[$links],\"peers\":[$peers],\"sync\":\"$sync\",\"transport\":\"$transport\"}$members"
+        if [ -e add ]; then extra=pairing
+        elif [ -n "$add_reason" ]; then extra=$add_reason; fi
+        if next_slot >/dev/null; then capacity=true; fi
+    elif [ "$role" = satellite ]; then
+        ports=$(leaf_ports_state)
+    fi
+    {
+        printf '{"role":"%s","state":"%s","transport":"%s","links":[%s],"peers":[%s],"sync":"%s","reason":"%s",' \
+            "$role" "$1" "$transport" "$links" "$peers" "$sync" "${2:-}"
+        printf '"slot":%d,"satellites":[%s],"ports":"%s","adding":"%s","can_add":%s}\n' \
+            "$slot" "$seats" "$ports" "$extra" "$capacity"
+    } >next
     mv next status
 }
 fresh() {
@@ -88,8 +104,8 @@ case "${1:-}" in
             isolate_port
         fi
         exit 0;;
-    pair|join|cancel|leave|run) ;;
-    *) echo 'ln6001-mesh pair | cancel | leave'; exit 2;;
+    pair|join|cancel|leave|add|cancel-add|run) ;;
+    *) echo 'ln6001-mesh pair | cancel | add | cancel-add | leave'; exit 2;;
 esac
 mkdir -p "$dir/delta"
 cd "$dir"
@@ -97,6 +113,7 @@ if [ "$1" != run ]; then
     exec 9>"$dir/action"
     flock -n 9 || exit 1
     case "$1" in
+        add|cancel-add) request_member "$1"; exit $?;;
         pair|join)
             [ ! -e owner ] && [ ! -e request ] && [ ! -e "$saved" ] || exit 1
             trap 'echo "$reason" >error; rm -f candidate request status' EXIT
@@ -118,6 +135,7 @@ if [ "$1" != run ]; then
         cancel) [ -f request ] && [ ! -e "$saved/active" ] || exit 1;;
         leave)
             [ -f "$saved/active" ] && clean_uci || exit 1
+            if ! leaf_ports_can_leave; then echo clients >error; exit 1; fi
             if ! port_free; then
                 echo port >error
                 exit 1
@@ -138,6 +156,7 @@ if [ "$1" != run ]; then
         recover
     fi
     if [ "$1" = leave ]; then
+        leaf_ports_can_leave || { echo clients >error; exit 1; }
         port_free || { echo port >error; exit 1; }
         leave_pair
         refresh
@@ -193,7 +212,7 @@ set_role() {
     wire_addresses
 }
 enroll() {
-    local rc materials target
+    local rc materials target invite
     progress bluetooth
     target=$(cat request)
     case "$target" in
@@ -213,7 +232,7 @@ enroll() {
         3) die overlap;;
         *) die failed;;
     esac
-    read -r role materials <ble-result || die invalid
+    read -r role materials invite <ble-result || die invalid
     rm -f ble-result
     [ "$role" = "$target" ] || die invalid
     if [ "$role" = satellite ]; then fresh || die busy; fi
@@ -226,6 +245,10 @@ enroll() {
     case "$materials" in *[!a-f0-9]*) die invalid;; esac
     suffix=$(printf '%s' "$materials" | cut -c49-60)
     printf '%s' "$materials" | cut -c1-48 | tr -d '\n' >secret
+    if [ -n "$invite" ]; then
+        [ "$role" = satellite ] && parse_invite "$invite" || die invalid
+        member_address "$materials" >leaf.mld || die invalid
+    fi
     [ "$(wc -c <secret)" = 48 ] || die failed
     sync=pending
     status waiting
@@ -236,7 +259,11 @@ backhaul() {
     regional || die unsupported
     # Leave the three standard AP sections available to the Wi-Fi settings UI.
     # The private mesh passphrase is not used on any client BSS.
-    bh=$({ printf 'LN6001 SAE '; cat secret; } | sha256sum | cut -c1-48)
+    if [ "$slot" = 1 ]; then
+        bh=$({ printf 'LN6001 SAE '; cat secret; } | sha256sum | cut -c1-48)
+    else
+        bh=$group_key
+    fi
     if [ "$role" = satellite ]; then
         # The satellite enables client APs only after it receives the profile.
         for i in 0 1 2; do q set "wireless.default_radio$i.disabled=1"; done
@@ -261,7 +288,11 @@ EOF
     # During pairing the client APs already own their addresses. At boot
     # the MLD may start first. Reserve local addresses once in the saved
     # backhaul section so either order keeps the peer's pinned identity.
-    octets=$(random 5)
+    if [ "$slot" = 1 ]; then
+        octets=$(random 5)
+    else
+        octets=$(cut -c4- leaf.mld | tr -d ':')
+    fi
     case "$octets" in *[!0-9a-f]*) die failed;; esac
     [ "${#octets}" = 10 ] || die failed
     octets=$(echo "$octets" | sed 's/../:&/g')
@@ -286,6 +317,7 @@ EOF
         q set "wireless.default_radio$i.network=$clients"
         if [ "$role" = controller ]; then q set "wireless.default_radio$i.disabled=0"; fi
     done
+    roam_stage || die wireless
     q commit wireless
     wifi reload
 }
@@ -307,11 +339,19 @@ allowed() {
     nft list chain inet fw4 forward_lnmesh | grep -q reject &&
     { [ "$role" = controller ] ||
         { [ "$(get network.lnleaf.device)" = br-leaf ] &&
-          [ "$(get network.lnleaf.proto)" = none ] &&
+          [ "$(get network.lnleaf.proto)" = none ] && leaf_ports_safe &&
           nft list chain inet fw4 forward_lnleaf | grep -q reject; }; }
 }
 
 observe() {
+    local ifaces sta active mask stations dir_ap ap n freq dev path wanted="" station_data
+    if [ -n "${1:-}" ]; then
+        wanted=$(cat "$1") || return 1
+    elif [ -f "$saved/active" ]; then
+        wanted=$(cat "$saved/mld") || return 1
+    elif [ -f join.mld ]; then
+        wanted=$(cat join.mld) || return 1
+    fi
     links=
     peers=
     transport=none
@@ -344,7 +384,13 @@ observe() {
         ifaces=
         for path in /sys/class/net/mlap10.sta*; do
             [ -e "$path" ] || continue
-            ifaces="$ifaces ${path##*/}"
+            dev=${path##*/}
+            [ -d "/sys/class/net/br-mesh/brif/$dev" ] || continue
+            if [ -n "$wanted" ]; then
+                station_data=$(iw dev "$dev" station dump 2>/dev/null) || continue
+                [ "$(echo "$station_data" | awk '$1=="Station"{print $2}')" = "$wanted" ] || continue
+            fi
+            ifaces="$ifaces $dev"
         done
     fi
     peers=$(for dev in $ifaces; do iw dev "$dev" station dump 2>/dev/null || :; done |
@@ -373,9 +419,7 @@ observe() {
     fi
     echo "$mac" | grep -Eq '^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$' || return 0
     [ "$mac" != 00:00:00:00:00:00 ] || return 0
-    if [ -f "$saved/active" ]; then
-        [ "$mac" = "$(cat "$saved/mld")" ] || { peers=; return 0; }
-    fi
+    if [ -n "$wanted" ] && [ "$mac" != "$wanted" ]; then peers=; return 0; fi
     case "$mask" in
         0x1|1) links='"5 GHz"';;
         0x2|2) links='"6 GHz"';;
@@ -417,7 +461,8 @@ split_profile() {
         ! grep -q '00:00:00:00:00:00' addresses && mv addresses affiliates
 }
 controller_sync() {
-    if clean_uci && snapshot >pending && valid pending && fronts_up && affiliates >>pending; then
+    if clean_uci && snapshot >pending && valid pending && fronts_up &&
+        { [ ! -e request ] || roam_ready; } && affiliates >>pending; then
         if ! cmp -s pending profile; then
             mv pending profile
             rm -f confirmed
@@ -484,9 +529,16 @@ else
     set_role
     for f in private public peer secret; do cp "$saved/$f" "$f"; done
     if [ -f "$saved/affiliates" ]; then cp "$saved/affiliates" affiliates; fi
+    if [ "$role" = controller ]; then
+        load_members
+    elif [ -f "$saved/slot" ]; then
+        slot=$(cat "$saved/slot")
+        case "$slot" in 2|3) ;; *) die invalid;; esac
+    fi
     [ "$(wc -c <secret)" -eq 48 ] || die invalid
     for _ in $(seq 1 90); do regional && break; sleep 1; done
     regional || die unsupported
+    leaf_ports_start
     sync=pending
     status offline
 fi
@@ -539,15 +591,25 @@ while sleep 1; do
         status error failed
         continue
     fi
+    if [ -e request ] && [ "$slot" != 1 ] && [ -n "$links" ]; then
+        # During enrollment expose only the authenticated control socket.
+        radio_path || die failed
+    fi
+    if [ -f "$saved/active" ] && [ $((tick%5)) = 0 ] && [ ! -e add ]; then
+        roam_upgrade || :
+    fi
     if [ "$role" = controller ]; then controller_sync; else satellite_sync; fi
+    group_poll
+    if [ -f "$saved/active" ] && [ $((tick%6)) = 0 ]; then neighbor_exchange || :; fi
     if [ "$sync" = applied ] && [ -n "$links" ] && [ -e request ]; then
         [ ! -e stopping ] || exit 0
         save_pair
         rm -f request
         rm -rf original
+        leaf_ports_start
+        [ "$role" != satellite ] || leaf_ports_safe || die invalid
         set_path
     fi
     if [ -e request ]; then status waiting; else status "$state"; fi
     tick=$((tick+1))
 done
-

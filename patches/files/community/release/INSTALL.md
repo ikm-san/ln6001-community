@@ -1,9 +1,9 @@
-# Installing LN6001 OpenWrt Community Firmware 261230
+# Installing LN6001 OpenWrt Community Firmware 261231
 
 The following steps cover a first installation from stock Linksys firmware
 using LuCI 1.2.0.15. The factory image clears your settings.
 
-For updates from Community Firmware 261228, see
+For updates from Community Firmware 261228 or 261230, see
 [Updating Community Firmware](#updating-community-firmware).
 
 ## Before flashing
@@ -51,10 +51,18 @@ help before attempting another installation.
 
 ## Updating Community Firmware
 
-To update from Community 261228, download
+To update from Community 261228 or 261230, download
 the new version’s `-sysupgrade.bin` and verify its SHA-256 checksum.
 In LuCI, open **System → Backup / Flash Firmware**, select the file
 and leave **Keep settings** checked. Leave **Force** off.
 Confirm the update and wait for the router to restart. Verify the saved
 settings and internet connection. If you use multiple WANs, review the
-mwan3 policies and **System → Startup**. The 261230 default is off.
+mwan3 policies and **System → Startup**. The 261231 default is off.
+
+### Updating an existing mesh
+
+Use LAN2 for local management of the satellite. Disconnect LAN1 and LAN3
+before upgrading it. Upgrade the satellite first, wait for it to reconnect,
+then upgrade the main router. Leave **Keep settings** checked on both.
+After the restart, check both bands in **Status → Mesh**. Use LAN1 and LAN3
+for clients only when the Mesh page lists them as client ports.

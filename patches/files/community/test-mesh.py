@@ -141,6 +141,8 @@ rm -f factory expires config wan stations
         shell = r"""
 set -eu
 role=$1
+slot=1
+roam_stage() { :; }
 draw=$2
 suffix=01234567
 clients=lan

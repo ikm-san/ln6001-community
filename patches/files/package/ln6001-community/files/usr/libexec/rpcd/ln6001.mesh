@@ -4,7 +4,7 @@ dir=/var/run/ln6001-mesh
 saved=/etc/ln6001-mesh
 failure() {
     code=$(cat "$dir/error" 2>/dev/null)
-    case "$code" in timeout|unsupported|busy|overlap|failed|invalid|interrupt|wireless|port) ;; *) code=busy;; esac
+    case "$code" in timeout|unsupported|busy|overlap|failed|invalid|interrupt|wireless|port|clients) ;; *) code=busy;; esac
 }
 case "$1:$2" in
     list:) echo '{"status":{},"action":{"command":"string"}}';;
@@ -27,7 +27,7 @@ case "$1:$2" in
         IFS= read -r input
         command=$(jsonfilter -s "$input" -e '@.command' 2>/dev/null)
         case "$command" in
-            pair|cancel|leave)
+            pair|cancel|leave|add|cancel-add)
                 if /usr/sbin/ln6001-mesh "$command" >/dev/null 2>&1; then
                     echo '{"ok":true}'
                 else

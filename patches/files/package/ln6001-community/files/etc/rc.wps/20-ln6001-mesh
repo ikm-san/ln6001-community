@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Use just the release edge. Never expose ordinary WPS on a pairing timeout.
 [ -f /var/run/ln6001-mesh/request ] && exit 0
+[ -f /var/run/ln6001-mesh/add ] && exit 0
 [ "$ACTION" = released ] || exit 1
 case "$SEEN" in
     0|1|2)
@@ -10,7 +11,11 @@ case "$SEEN" in
         ;;
     3|4|5|6|7|8)
         # Explicit ordinary WPS on a standalone AP.
-        [ -e /etc/ln6001-mesh ] || SEEN=1 /etc/rc.wps/40-wps_ap
+        if [ ! -e /etc/ln6001-mesh ]; then
+            SEEN=1 /etc/rc.wps/40-wps_ap
+        elif [ "$(cat /etc/ln6001-mesh/active 2>/dev/null)" = controller ]; then
+            /usr/sbin/ln6001-mesh add >/dev/null 2>&1
+        fi
         ;;
 esac
 exit 0

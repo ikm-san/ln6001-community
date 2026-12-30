@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Button-scoped BLE rendezvous for two LN6001 units. Only ephemeral public
- * keys cross LE. This is proximity onboarding, not manufacturer attestation.
- * The existing authenticated profile exchange must complete before commit. */
+/* Button-scoped BLE rendezvous. Initial pairing retains the v1 exchange.
+ * An additional satellite also needs the existing backhaul credentials.
+ * This is proximity onboarding, not manufacturer attestation. */
 #define _GNU_SOURCE
 #include <bluetooth/bluetooth.h>
 #include <bluetooth/hci.h>
@@ -11,6 +11,7 @@
 #include <openssl/hmac.h>
 #include <openssl/kdf.h>
 #include <openssl/sha.h>
+#include <openssl/rand.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -111,6 +112,7 @@ struct peer {
     struct sockaddr_l2 addr;
     byte digest[12];
     bool seen;
+    byte role;
 };
 static int found(struct peer *p, const byte *v, unsigned n, byte role)
 {
@@ -119,11 +121,14 @@ static int found(struct peer *p, const byte *v, unsigned n, byte role)
     if (rssi < -45 || rssi > 0) return 0;
     for (unsigned i=14; i<n && v[i]; i+=v[i]+1) {
         if (i+v[i]>=n) return 0;
-        if (v[i]!=30 || v[i+1]!=0x21 || memcmp(v+i+2,service,16) || v[i+18]!=role)
+        if (v[i]!=30 || v[i+1]!=0x21 || memcmp(v+i+2,service,16))
             continue;
-        if (p->seen && (memcmp(&p->addr.l2_bdaddr,v,6) ||
+        byte offered = v[i+18];
+        if (offered != role && !(role == 0x11 && offered == 0x21)) continue;
+        if (p->seen && (p->role != offered || memcmp(&p->addr.l2_bdaddr,v,6) ||
                          memcmp(p->digest,v+i+19,12))) return OVERLAP;
         p->seen = true;
+        p->role = offered;
         p->addr = local;
         p->addr.l2_bdaddr_type = v[6];
         p->addr.l2_psm = htobs(PSM);
@@ -167,14 +172,15 @@ static int listen_le(void)
     return fd;
 }
 static bool key_material(EVP_PKEY *key, const byte remote[32], const byte keys[64],
-                         byte result[64])
+                         bool extra, byte result[96])
 {
     byte shared[32];
     size_t len=sizeof(shared);
     EVP_PKEY *peer=EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519,NULL,remote,32);
     EVP_PKEY_CTX *ctx=EVP_PKEY_CTX_new(key,NULL);
     EVP_PKEY_CTX *hk=EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF,NULL);
-    static const byte label[]="LN6001 BLE mesh v1";
+    byte label[]="LN6001 BLE mesh v1";
+    if (extra) label[sizeof(label)-2]='2';
     bool ok = peer && ctx && hk && EVP_PKEY_derive_init(ctx)>0 &&
         EVP_PKEY_derive_set_peer(ctx,peer)>0 &&
         EVP_PKEY_derive(ctx,shared,&len)>0 && len==32 &&
@@ -182,16 +188,53 @@ static bool key_material(EVP_PKEY *key, const byte remote[32], const byte keys[6
         EVP_PKEY_CTX_set1_hkdf_salt(hk,label,sizeof(label)-1)>0 &&
         EVP_PKEY_CTX_set1_hkdf_key(hk,shared,32)>0 &&
         EVP_PKEY_CTX_add1_hkdf_info(hk,keys,64)>0 &&
-        EVP_PKEY_derive(hk,result,&(size_t){64})>0;
+        EVP_PKEY_derive(hk,result,&(size_t){extra ? 96 : 64})>0;
     OPENSSL_cleanse(shared,sizeof(shared));
     EVP_PKEY_free(peer);
     EVP_PKEY_CTX_free(ctx);
     EVP_PKEY_CTX_free(hk);
     return ok;
 }
-static int enroll(bool client, bool probe)
+/* Additional peer: slot, SSID suffix, SAE password and controller MLD.
+ * The original pair's profile key and network credentials are never the
+ * same key. Keep the record local until its authentication tag verifies.
+ * Use small records to stay within the original LE packet size. */
+enum { JOIN = 1+12+48+17, IV = 12, TAG = 16 };
+static bool protect(bool seal, const byte key[32], byte data[JOIN], byte packet[IV+JOIN+TAG])
 {
-    byte keys[64], output[64], hash[12];
+    EVP_CIPHER_CTX *ctx=EVP_CIPHER_CTX_new();
+    if (!ctx) return false;
+    byte buf[JOIN+EVP_MAX_BLOCK_LENGTH], *tag=packet+IV+JOIN;
+    int n=0, tail=0;
+    bool ok=(!seal || RAND_bytes(packet,IV)==1) &&
+        EVP_CipherInit_ex(ctx,EVP_aes_256_gcm(),NULL,key,packet,seal)==1 &&
+        EVP_CipherUpdate(ctx,buf,&n,seal ? data : packet+IV,JOIN)==1 &&
+        (seal || EVP_CIPHER_CTX_ctrl(ctx,EVP_CTRL_GCM_SET_TAG,TAG,tag)==1) &&
+        EVP_CipherFinal_ex(ctx,buf+n,&tail)==1 && n+tail==JOIN &&
+        (!seal || EVP_CIPHER_CTX_ctrl(ctx,EVP_CTRL_GCM_GET_TAG,TAG,tag)==1);
+    if (ok) memcpy(seal ? packet+IV : data,buf,JOIN);
+    EVP_CIPHER_CTX_free(ctx);
+    OPENSSL_cleanse(buf,sizeof(buf));
+    return ok;
+}
+static bool invitation(int fd, bool client, const byte key[32], byte data[JOIN+1])
+{
+    byte packet[IV+JOIN+TAG];
+    if (!client && (fread(data,1,JOIN,stdin)!=JOIN || getchar()!=EOF ||
+                    !protect(true,key,data,packet))) return false;
+    int64_t until=now()+6000;
+    for (size_t i=0; i<sizeof(packet); i+=32) {
+        ssize_t n=sizeof(packet)-i<32 ? sizeof(packet)-i : 32;
+        if (!ready(fd,client ? POLLIN : POLLOUT,until)) return false;
+        if (client) {
+            if (recv(fd,packet+i,n,MSG_TRUNC)!=n) return false;
+        } else if (send(fd,packet+i,n,MSG_NOSIGNAL)!=n) return false;
+    }
+    return !client || protect(false,key,data,packet);
+}
+static int enroll(bool client, bool probe, bool extra)
+{
+    byte keys[64], output[96], hash[12], join[JOIN+1]={0};
     struct peer p={0};
     int rc;
     if (client) {
@@ -199,6 +242,7 @@ static int enroll(bool client, bool probe)
         if (rc) return rc;
         if (!p.seen) return TIMEOUT;
         if (probe) return 0;
+        extra = p.role == 0x21;
     }
     byte *mine=keys+(client?32:0), *other=keys+(client?0:32);
     EVP_PKEY *key=EVP_PKEY_Q_keygen(NULL,NULL,"X25519");
@@ -211,24 +255,24 @@ static int enroll(bool client, bool probe)
         if (fd<0 || !ready(fd,POLLIN,now()+6000) ||
             recv(fd,other,32,MSG_TRUNC)!=32) return FAILED;
         tag(other,hash);
-        if (memcmp(p.digest,hash,12) || !advertise(0x12,mine) ||
+        if (memcmp(p.digest,hash,12) || !advertise(extra?0x22:0x12,mine) ||
             send(fd,mine,32,MSG_NOSIGNAL)!=32) return FAILED;
     } else {
         int listener=listen_le();
-        if (listener<0 || !advertise(0x11,mine)) return FAILED;
+        if (listener<0 || !advertise(extra?0x21:0x11,mine)) return FAILED;
         fprintf(stderr,"BLE: waiting for satellite\n");
         if (!ready(listener,POLLIN,now()+120000)) return TIMEOUT;
         fd=accept4(listener,NULL,NULL,SOCK_NONBLOCK);
         if (fd<0 || !quiet() || send(fd,mine,32,MSG_NOSIGNAL)!=32 ||
             !ready(fd,POLLIN,now()+8000) || recv(fd,other,32,MSG_TRUNC)!=32) return FAILED;
         fprintf(stderr,"BLE: checking satellite\n");
-        if ((rc=discover(&p,0x12,6))) return rc;
+        if ((rc=discover(&p,extra?0x22:0x12,6))) return rc;
         tag(other,hash);
         if (!p.seen || memcmp(hash,p.digest,12) || ready(listener,POLLIN,now()+50))
             return OVERLAP;
         close(listener);
     }
-    if (!memcmp(mine,other,32) || !key_material(key,other,keys,output)) return FAILED;
+    if (!memcmp(mine,other,32) || !key_material(key,other,keys,extra,output)) return FAILED;
     EVP_PKEY_free(key);
     /* Both ends confirm the fresh session before altering Wi-Fi. */
     byte confirm[32], expected[32], response[32];
@@ -240,6 +284,7 @@ static int enroll(bool client, bool probe)
         CRYPTO_memcmp(expected,response,32) || !quiet()) return FAILED;
     /* Do not close a sequenced-packet Bluetooth channel with the last
      * confirmation still waiting in the controller's transmit queue. */
+    if (extra && !invitation(fd,client,output+64,join)) return FAILED;
     byte ok=1;
     if (client) {
         if (send(fd,&ok,1,MSG_NOSIGNAL)!=1) return FAILED;
@@ -250,13 +295,16 @@ static int enroll(bool client, bool probe)
     /* Private pipe only. Preserve the existing profile input format. */
     printf("%s ",client?"satellite":"controller");
     for (int i=0;i<30;i++) printf("%02x",output[i]);
+    if (extra && client) printf(" %s",join);
     putchar('\n');
+    OPENSSL_cleanse(join,sizeof(join));
     OPENSSL_cleanse(output,sizeof(output));
     return fflush(stdout) ? FAILED : 0;
 }
 int main(int argc,char **argv)
 {
-    if (argc!=2 || (strcmp(argv[1],"controller") && strcmp(argv[1],"satellite") && strcmp(argv[1],"probe"))) return FAILED;
+    if (argc!=2 || (strcmp(argv[1],"controller") && strcmp(argv[1],"satellite") &&
+                    strcmp(argv[1],"add") && strcmp(argv[1],"probe"))) return FAILED;
     if (prctl(PR_SET_PDEATHSIG,SIGTERM) || getppid()==1) return FAILED;
     signal(SIGTERM,stop);
     signal(SIGINT,stop);
@@ -268,7 +316,8 @@ int main(int argc,char **argv)
     if (mg<0 || bind(mg,(void *)&control,sizeof(control))) return FAILED;
     atexit(cleanup);
     if (!command(FEATURES,NULL,0)) return FAILED;
-    int rc=enroll(strcmp(argv[1],"controller")!=0,!strcmp(argv[1],"probe"));
+    bool extra=!strcmp(argv[1],"add");
+    int rc=enroll(!extra && strcmp(argv[1],"controller")!=0,!strcmp(argv[1],"probe"),extra);
     if (rc==FAILED) perror("BLE enrollment");
     return rc;
 }

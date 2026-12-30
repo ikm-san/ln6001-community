@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Single peer on the private control network. No shell, filenames or RPC over the wire.
+// One pinned peer per control socket. No shell, filenames or RPC over the wire.
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -15,6 +15,7 @@
 #define STATE "/var/run/ln6001-mesh/"
 #define LIMIT 1024
 static unsigned char secret[48];
+static int additional;
 static const char identity[] = "LN6001-profile-v3";
 
 static unsigned int client(SSL *ssl, const char *hint, char *id, unsigned int n,
@@ -62,13 +63,41 @@ static int accept_peer(SSL *tls)
 	if (!receive(tls, key, 44) || key[43] != '=' ||
 	    strspn((char *)key, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/") != 43)
 		return 0;
-	int fd = open(STATE "peer", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+	int fd = open("peer", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
 	if (fd < 0)
-		return errno == EEXIST && load(STATE "peer", current) == 44 && !memcmp(key, current, 44);
+		return errno == EEXIST && load("peer", current) == 44 && !memcmp(key, current, 44);
 	int ok = write(fd, key, 44) == 44;
 	close(fd);
-	if (!ok) unlink(STATE "peer");
+	if (!ok) unlink("peer");
 	return ok;
+}
+
+// One radio report per client band. Requests and replies use the same PSK
+// session as the profile. Only already enrolled peers can exchange reports.
+// Store an immutable snapshot, never an arbitrary path supplied by the peer.
+static int report(SSL *tls, int serving)
+{
+	unsigned char data[2+LIMIT];
+	const char *src = serving ? "reports" : "local.nr";
+	int n = load(src, data+2);
+	if (!n || (!serving && n > 306)) return 0;
+	data[0] = n >> 8;
+	data[1] = n;
+	if (SSL_write(tls, data, n+2) != n+2 || !receive(tls, data, 2)) return 0;
+	n = (data[0] << 8) | data[1];
+	if (!n || n > (serving ? 306 : 918) || !receive(tls, data, n)) return 0;
+	for (int i=0; i<n; i++)
+		if (!data[i] || !strchr("0123456789abcdef -\n", data[i])) return 0;
+	if (!serving) return fwrite(data,1,n,stdout)==(size_t)n && !fflush(stdout);
+	char name[48];
+	snprintf(name, sizeof(name), "sent-nr-%ld", (long)getpid());
+	int fd=open(name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
+	if (fd<0) return 0;
+	int ok=write(fd,data,n)==n;
+	close(fd);
+	if (ok && !rename(name,"peer.nr")) return 1;
+	unlink(name);
+	return 0;
 }
 
 // A successful download isn't evidence that the radios applied the profile.
@@ -77,14 +106,27 @@ static int publish(SSL *tls)
 {
 	unsigned char frame[2+LIMIT], reply;
 	char name[128];
-	snprintf(name, sizeof(name), STATE "sent-%ld", (long)getpid());
-	if (link(STATE "profile", name)) return 0;
+	snprintf(name, sizeof(name), "sent-%ld", (long)getpid());
+	if (link("profile", name)) return 0;
 	int n = load(name, frame+2);
 	frame[0] = n >> 8;
 	frame[1] = n;
 	if (n && SSL_write(tls, frame, n+2) == n+2 && receive(tls, &reply, 1)) {
-		if (reply == 'A' && accept_peer(tls) && !rename(name, STATE "confirmed")) {
+		if (reply == 'N' && !access("confirmed",F_OK) && !access("peer",F_OK)) {
+			unlink(name);
+			return report(tls,1);
+		}
+		if (reply == 'A' && accept_peer(tls) && !rename(name, "confirmed")) {
 			unlink(name); /* Same-inode renames may leave the old link. */
+			// Let the controller cancel or persist a pending addition before
+			// its satellite commits. A cancelled session never sees success.
+			if (additional) {
+				int attempts=60;
+				while (access("registered", F_OK)) {
+					if (!attempts-- || access("confirmed", F_OK)) return 0;
+					usleep(100000);
+				}
+			}
 			return SSL_write(tls, "Y", 1) == 1;
 		}
 	}
@@ -98,10 +140,11 @@ static int download(SSL *tls, int confirm)
 	if (!receive(tls, data, 2)) return 0;
 	int n = (data[0] << 8) | data[1];
 	if (!n || n >= LIMIT || !receive(tls, data, n)) return 0;
+	if (confirm==2) return SSL_write(tls,"N",1)==1 && report(tls,0);
 	if (!confirm)
 		return SSL_write(tls, "G", 1) == 1 && fwrite(data, 1, n, stdout) == (size_t)n && !fflush(stdout);
-	if (load(STATE "current", local) != n || memcmp(data, local, n)) return 0;
-	if (load(STATE "public", local) != 44) return 0;
+	if (load("current", local) != n || memcmp(data, local, n)) return 0;
+	if (load("public", local) != 44) return 0;
 	return SSL_write(tls, "A", 1) == 1 && SSL_write(tls, local, 44) == 44 &&
 	       receive(tls, data, 1) && data[0] == 'Y';
 }
@@ -121,12 +164,18 @@ done:
 
 int main(int argc, char **argv)
 {
-	int wired = argc == 3 && !strcmp(argv[2],"wired");
-	if (!wired && argc != 2) return 2;
-	const char *dev = wired ? "lnwg" : "br-mesh";
-	const char *local = wired ? "169.254.240.9" : "192.0.2.1";
-	const char *remote = wired ? "169.254.240.10" : "192.0.2.2";
+	if (argc != 2 && argc != 3) return 2;
 	int serving = !strcmp(argv[1],"serve"), confirm = !strcmp(argv[1],"confirm");
+	if (!strcmp(argv[1],"neighbors")) confirm=2;
+	int wired = argc == 3 && !strcmp(argv[2],"wired");
+	int radio = argc == 3 && (serving ?
+		(!strcmp(argv[2],"node2") || !strcmp(argv[2],"node3")) : !strcmp(argv[2],"radio"));
+	if (argc == 3 && !wired && !radio) return 2;
+	additional = radio;
+	if (chdir(STATE) || (serving && radio && chdir(argv[2]))) return 2;
+	const char *dev = radio ? "lnframe" : wired ? "lnwg" : "br-mesh";
+	const char *local = radio ? "169.254.240.13" : wired ? "169.254.240.9" : "192.0.2.1";
+	const char *remote = radio ? "169.254.240.14" : wired ? "169.254.240.10" : "192.0.2.2";
 	if (!serving && !confirm && strcmp(argv[1],"fetch")) return 2;
 	if (serving && (prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() == 1)) return 2;
 	if (fread(secret, 1, sizeof(secret), stdin) != sizeof(secret) || getchar() != EOF)
@@ -145,7 +194,7 @@ int main(int argc, char **argv)
 	int sock = socket(AF_INET, SOCK_STREAM, 0), yes = 1;
 	if (sock < 0 || setsockopt(sock,SOL_SOCKET,SO_BINDTODEVICE,dev,strlen(dev)+1)) return 2;
 	if (!serving) {
-		alarm(7);
+		alarm(additional ? 10 : 7);
 		if (connect(sock,(struct sockaddr *)&addr,sizeof(addr))) return 1;
 		return transfer(ctx,sock,0,confirm);
 	}
@@ -160,7 +209,7 @@ int main(int argc, char **argv)
 		// Only the paired network peer may attempt the bounded handshake.
 		if (peer.sin_addr.s_addr == inet_addr(remote) && fork() == 0) {
 			close(sock);
-			alarm(5);
+			alarm(additional ? 8 : 5);
 			_exit(transfer(ctx,fd,1,0));
 		}
 		close(fd);

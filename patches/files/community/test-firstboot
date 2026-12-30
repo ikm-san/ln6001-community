@@ -9,7 +9,7 @@ root="$(realpath "$1")"
 bwrap --unshare-user --uid 0 --gid 0 --unshare-net --unshare-pid \
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
     --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp --tmpfs /etc \
-    --ro-bind "$root" /target --ro-bind "$root/lib" /arm/lib \
+    --ro-bind "$root" /rom --ro-bind "$root" /target --ro-bind "$root/lib" /arm/lib \
     --ro-bind "$root/usr/lib" /arm/usr/lib --ro-bind-data 3 /cases \
     /usr/bin/qemu-aarch64 -L /arm /target/bin/busybox ash /cases 3<<'CASES'
 set -eu
@@ -20,6 +20,35 @@ echo JP >/tmp/ln6001-radio/country
 awk(){ qemu-aarch64 -L /arm /target/usr/bin/gawk "$@"; }
 passwd(){ qemu-aarch64 -L /arm /target/bin/busybox passwd "$@"; }
 uci(){ qemu-aarch64 -L /arm /target/sbin/uci "$@"; }
+# The stock SQM template names eth1. Only an untouched queue may change.
+sqm_default(){ ( . /target/etc/uci-defaults/97-ln6001-sqm ); }
+cp /rom/etc/config/sqm /etc/config/sqm
+sqm_default
+test "$(uci get sqm.eth1.interface)" = wan
+uci commit sqm
+sqm_default
+test "$(uci get sqm.eth1.enabled)" = 0
+test "$(uci get sqm.eth1.qdisc)" = cake
+test "$(uci get sqm.eth1.script)" = piece_of_cake.qos
+test -z "$(uci changes sqm)"
+cp /rom/etc/config/sqm /etc/config/sqm
+uci set sqm.eth1.upload=43210
+sqm_default
+test "$(uci get sqm.eth1.interface)" = eth1
+uci commit sqm
+cp /etc/config/sqm /tmp/sqm.saved
+sqm_default
+test -z "$(uci changes sqm)"
+cmp /tmp/sqm.saved /etc/config/sqm
+uci set sqm.eth1.interface=wan.42
+uci set sqm.eth1.enabled=1
+uci commit sqm
+sqm_default
+test "$(uci get sqm.eth1.interface)" = wan.42
+test "$(uci get sqm.eth1.enabled)" = 1
+test "$(uci get sqm.eth1.upload)" = 43210
+test -z "$(uci changes sqm)"
+echo 'PASS SQM default, repeat, pending change and saved queue'
 boot_hook_add(){ :; }
 logger(){ :; }
 . /target/lib/preinit/81_ln6001_region

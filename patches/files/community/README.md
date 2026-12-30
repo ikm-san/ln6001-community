@@ -1,6 +1,6 @@
-# Building LN6001 OpenWrt Community Firmware 261230
+# Building LN6001 OpenWrt Community Firmware 261231
 
-The 261230 release uses the tested build identifier `r0-30e256f-ble2-261230`.
+The release version is `r0-30e256f-sqm1-261231`.
 For installation, use the [installation and update guide](release/INSTALL.md).
 See the [test results](QUALIFICATION.md) for coverage and limitations.
 Both profiles include transparent proxy support. The full profile includes
@@ -85,13 +85,20 @@ dynamic DNS, multiple WANs, UPnP, IPsec and Tailscale. They also include
 WireGuard, OpenVPN, ZeroTier and network diagnostics. Configure only
 the services you use. Wi-Fi Segments can stage separate guest, IoT
 and work networks. Validate isolation with real clients on each network
-before relying on it. Two-node mesh is opt-in.
+before relying on it. Mesh is opt-in.
 
 The image includes mwan3 and its LuCI controls. Startup is disabled by
 default so a single WAN can establish IPv6 and MAP-E. For multiple WANs,
 configure the interfaces and policies first, then enable the service in
 **System → Startup**. After an upgrade, check the service state before
 relying on a custom multi-WAN setup.
+
+In **Network → SQM QoS**, the new queue uses the `wan` port, CAKE and
+`piece_of_cake.qos`. Traffic shaping starts off. On the main router, enter
+download and upload rates in kbit/s for your connection before enabling
+the queue. The sample rates are placeholders. The startup script lists
+available queue disciplines for LuCI even when shaping is off. Check the
+interface if you use a different WAN. Upgrades retain saved SQM settings.
 
 On new installations, Adblock is off with HaGeZi TIF Mini selected.
 The optional [TOFU Japanese filter](https://github.com/tofukko/filter)
@@ -222,6 +229,13 @@ python3 -B community/verify.py
 python3 -B community/verify-images.py
 python3 -B community/test-mlo.py
 python3 -B community/test-mesh.py
+python3 -B community/test-roam.py
+python3 -B community/test-mesh-ports.py
+# Enrollment needs the OpenSSL and BlueZ development headers.
+python3 -B community/test-mesh-enrollment.py
+# Linux with unprivileged user namespaces, iproute2, nftables and ping.
+# Use CHECK_LAN4=1 for WireGuard with wg and the kernel module available.
+./community/test-mesh-group
 python3 -B community/test-dhcp-probe.py
 ./community/test-region
 ./community/test-clock
@@ -276,12 +290,12 @@ Do not mix arbitrary snapshot packages or kernel modules with this build.
   radio applied it. Check the live SSID and reconnect a test client.
   Bluetooth onboarding and physical button operation need separate tests.
 
-### Pairing two LN6001 routers
+### Pairing LN6001 routers
 
-This test is for two factory JP units with the three standard access points
-enabled. Keep prplMesh off. Use a wired management connection to each unit
-and finish any pending LuCI changes. Leave both LAN4 ports and the second
-router's WAN port empty. Use the factory Wi-Fi security settings or WPA3
+Use factory JP units with the three standard access points enabled. Keep
+prplMesh off. Connect management computers to LAN2. Finish pending LuCI
+changes. Leave LAN4 unplugged during initial setup. On each new satellite,
+also leave WAN, LAN1 and LAN3 unplugged. Use the factory Wi-Fi security settings or WPA3
 with required management frame protection. The lower bands also accept
 WPA2/WPA3 mixed mode with optional management frame protection.
 
@@ -299,13 +313,17 @@ WPA2/WPA3 mixed mode with optional management frame protection.
    or press it briefly once paired.
 2. Check the roles, the peer, both wireless links and **Applied** on both
    pages. Confirm a wireless client on the satellite gets its address and
-   gateway from the controller. Its other LAN ports provide separate local
-   management access.
+   gateway from the controller. LAN2 always provides local management.
+   Once the Mesh page lists LAN1 and LAN3 as client ports, they should
+   provide the same network as the satellite Wi-Fi. Use them for end
+   devices only. Never cable them back to the main LAN or to each other.
+   A custom configuration or a connected cable can leave both ports on
+   the local management network. Check the page before using either port.
 3. Change Wi-Fi names and passwords on the controller. Allow the satellite
    to reconnect before checking all three bands. Keep the private
    backhaul settings unchanged. The paired profile uses 80 MHz channels
    with primary channels 36 and 37 on 5 and 6 GHz respectively.
-4. To test Ethernet, connect LAN4 directly to LAN4 after pairing.
+4. Connect LAN4 on the controller to LAN4 on the **first satellite**.
    Check that both pages report Ethernet. Unplug the cable and check that
    Wi-Fi takes over. The two paths must never forward at the same time.
 5. Restart one router at a time. Check recovery without another WPS
@@ -317,9 +335,35 @@ WPA2/WPA3 mixed mode with optional management frame protection.
 6. Restart the controller with a client on the satellite. Check the peer
    identity and both backhaul links again, then verify traffic through the
    controller. Restart the satellite and repeat the checks after it rejoins.
-7. To separate the routers, unplug LAN4 and select **Leave mesh** on each.
+7. Before leaving the mesh, unplug LAN4 and disconnect LAN1 and LAN3
+   clients on the satellites. Select **Leave mesh** on each router.
    The controller keeps its Wi-Fi names and passwords. The satellite
    returns to its own settings. Keep configuration backups private.
+
+### Additional satellites
+
+Pair the first satellite before adding another. Each additional satellite
+connects directly to the controller over Wi-Fi. Bring up one fresh satellite
+at a time. During its first five minutes choose **Add satellite** on the
+controller or hold the controller WPS button for 3–8 seconds and release.
+A short press after the first pairing still starts ordinary client WPS.
+Leave the satellite untouched. The first pair may keep using LAN4.
+
+Check that the new entry shows both bands and **Applied**. There are
+three satellite slots in total. LAN4 stays unused on satellites 2 and 3.
+The controller keeps a slot for an absent satellite. Leaving on the
+controller removes the entire mesh. To replace a saved device, leave on
+all the units and pair again.
+
+### Client roaming
+
+The paired client networks enable 802.11k neighbor reports, 802.11v
+transition support and 802.11r over-the-air fast transition unless a
+custom roaming policy already exists. The client decides when to move.
+Test a compatible client between access points with matching network
+names and credentials. Verify the BSSID changes, fast transition completes
+and IPv4 and IPv6 still work. Test an ordinary client as well. Backhaul
+link recovery and client roaming are separate checks.
 
 ## A/B safeguards
 

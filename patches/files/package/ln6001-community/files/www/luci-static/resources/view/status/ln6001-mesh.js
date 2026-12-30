@@ -30,7 +30,8 @@ function row(label, value, header = false) {
 
 const labels = {
     pair: t('Pair', 'ペアリングする'), cancel: t('Cancel pairing', 'ペアリングを中止'),
-    leave: t('Leave mesh', 'メッシュから離脱')
+    leave: t('Leave mesh', 'メッシュから離脱'),
+    add: t('Add satellite', '子機を追加'), 'cancel-add': t('Cancel pairing', 'ペアリングを中止')
 };
 const reasons = {
     timeout: t('Pairing timed out. Start again on the main router.', '時間切れです。親機からやり直してください。'),
@@ -41,6 +42,7 @@ const reasons = {
     failed: t('Setup failed. Check both routers and try again.', '設定に失敗しました。両方のルーターを確認してやり直してください。'),
     invalid: t('Check the Wi-Fi settings on both routers before trying again.', '両方のルーターの Wi-Fi 設定を確認してやり直してください。'),
     interrupt: t('Setup was interrupted. Check both routers before trying again.', '設定が中断されました。両方のルーターを確認してやり直してください。'),
+    clients: t('Unplug LAN1 and LAN3 on the satellite before leaving the mesh.', 'メッシュから離脱する前に、子機の LAN1 と LAN3 を抜いてください。'),
     port: t('LAN4 is unavailable. Unplug LAN4 on both routers and try again.',
         'LAN4 を使用できません。両方の機器の LAN4 ケーブルを抜き、もう一度お試しください。'),
     wireless: t('Check that both Wi-Fi radios are available on 5 GHz and 6 GHz.', '5 GHz と 6 GHz の Wi-Fi が両方とも利用できるか確認してください。')
@@ -49,8 +51,35 @@ const reason = code => Object.hasOwn(reasons, code) ? reasons[code] : reasons.fa
 
 const disconnect = t('Unplug LAN4 on both routers before pairing or leaving the mesh. Keep the second router’s WAN port unplugged.',
     'ペアリング時と離脱時は、親機と子機の LAN4 ケーブルを抜いてください。子機の WAN ポートには何も接続しないでください。');
-const wiring = t('Pairing reserves LAN4 on both routers. For a wired link, connect their LAN4 ports directly after pairing. The other LAN ports on the second router are for local management only.',
-    'ペアリングすると、両方の LAN4 がメッシュ専用になります。有線でつなぐ場合は、ペアリング完了後に LAN4 同士を直接接続します。子機のほかの LAN ポートは子機の管理専用です。');
+const wiring = t('On the satellite, use LAN1 and LAN3 for client devices only and LAN2 for local management. Only the first satellite can use a direct LAN4 connection to the controller.',
+    '子機の LAN1 と LAN3 は端末専用、LAN2 は管理用です。親機と LAN4 同士で有線接続できるのは、1 台目の子機だけです。');
+const invitation = t('Place one new satellite nearby. Keep its WAN and LAN ports unplugged. Start pairing within five minutes of its first boot after installation or reset. No button press is needed on the satellite.',
+    '追加する子機を 1 台だけ親機のそばに置き、WAN と LAN には何も接続しないでください。新規インストールまたは初期化後の初回起動から 5 分以内にペアリングを開始します。子機の操作は不要です。');
+const privacy = t('Pair in a private area. Bluetooth proximity cannot verify who owns a nearby router.',
+    '近くの機器の所有者は確認できないため、第三者が近くにいない場所で操作してください。');
+const signal = p => Number.isFinite(p.signal) && p.signal < 0 ? p.signal + ' dBm' : t('Unavailable', '不明');
+const isPeer = p => p && typeof p.address === 'string' && /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(p.address);
+
+function memberRows(data) {
+    const rows = [];
+    for (const m of data.satellites) {
+        const wired = m.transport === 'ethernet';
+        const bands = ['5 GHz', '6 GHz'].filter(b => m.links.includes(b));
+        const peer = m.peers.find(isPeer);
+        const online = wired || bands.length > 0;
+        const path = wired ? paths.ethernet : (online ? bands.join(' / ') : states.offline);
+        const title = t('Satellite ', '子機 ') + m.slot;
+        rows.push(row(title, path, true));
+        if (online && peer) {
+            rows.push(row(t('MAC address', 'MAC アドレス'), peer.address));
+            if (!wired)
+                rows.push(row(t('Signal strength', '信号強度'), signal(peer)));
+        }
+        if (online)
+            rows.push(row(t('Wi-Fi settings sync', 'Wi-Fi 設定の同期'), sync[m.sync]));
+    }
+    return rows;
+}
 
 function commandFor(data) {
     if (!data || !Object.hasOwn(roles, data.role) || !Object.hasOwn(states, data.state) ||
@@ -59,6 +88,15 @@ function commandFor(data) {
         return null;
     if (data.state === 'pairing' || data.state === 'waiting')
         return 'cancel';
+    if (data.role === 'controller' && data.satellites != null) {
+        if (!Array.isArray(data.satellites) || data.satellites.length > 3 ||
+            !data.satellites.every((m, i, group) => m && [1, 2, 3].includes(m.slot) &&
+                (i === 0 ? m.slot === 1 : m.slot > group[i - 1].slot) &&
+                Array.isArray(m.peers) && Array.isArray(m.links) && Object.hasOwn(sync, m.sync)))
+            return null;
+        if (data.adding === 'pairing')
+            return 'cancel-add';
+    }
     return data.role === 'off' ? 'pair' : 'leave';
 }
 
@@ -76,7 +114,7 @@ function details(data, command, admin) {
         if (data.state !== 'error')
             parts.push(paragraph(t('Mesh is off.', 'メッシュは無効です。')));
         if (admin) {
-            parts.push(E('h3', {}, t('Connect two routers', 'ルーターを 2 台接続する')));
+            parts.push(E('h3', {}, t('Pair the first satellite', '1 台目の子機を接続する')));
             parts.push(E('ol', {}, [
                 E('li', {}, disconnect),
                 E('li', {}, t('Place the new satellite next to the main router. It listens for Bluetooth during the first five minutes after a clean installation or factory reset.',
@@ -84,8 +122,7 @@ function details(data, command, admin) {
                 E('li', {}, t('On the main router only, briefly press WPS once or select Pair. The satellite joins automatically.',
                     '親機の WPS ボタンを短く 1 回押すか、親機で「ペアリングする」を選びます。子機の操作は不要です。'))
             ]));
-            parts.push(paragraph(t('Pair in a private area. Bluetooth proximity cannot verify who owns a nearby router.',
-                '近くの機器の所有者は確認できないため、第三者が近くにいない場所で操作してください。')));
+            parts.push(paragraph(privacy));
             parts.push(paragraph(t('For ordinary WPS with a Wi-Fi client, hold WPS for 3–8 seconds before mesh setup. After setup, press it briefly.',
                 'Wi-Fi 端末を WPS で接続するには、メッシュ設定前はボタンを 3～8 秒間長押しし、設定後は短く押します。')));
             parts.push(paragraph(wiring));
@@ -101,6 +138,24 @@ function details(data, command, admin) {
         return E('div', {}, parts);
     }
 
+    if (data.role === 'controller' && data.satellites?.length) {
+        parts.push(E('table', { 'class': 'table' }, [
+            row(t('This router', 'この機器の役割'), roles.controller),
+            ...memberRows(data)
+        ]));
+        if (command === 'cancel-add')
+            parts.push(paragraph(t('Pairing a new satellite. Leave the satellite untouched.', '子機を追加しています。子機の操作は不要です。')));
+        else {
+            if (data.adding && data.adding !== 'idle')
+                parts.push(paragraph(reason(data.adding)));
+            if (admin && data.can_add === true)
+                parts.push(paragraph(t('To add another satellite, select Add satellite or hold WPS on this router for 3–8 seconds. A short press starts ordinary WPS.',
+                    '子機を追加するには「子機を追加」を選ぶか、親機の WPS ボタンを 3～8 秒間長押しします。短く押すと通常の WPS が始まります。')));
+        }
+        if (admin) parts.push(paragraph(wiring));
+        return E('div', {}, parts);
+    }
+
     const online = data.state === 'connected' || data.state === 'degraded';
     const fields = [
         row(t('Status', '状態'), states[data.state]),
@@ -113,42 +168,54 @@ function details(data, command, admin) {
     fields.push(row(t('Wi-Fi settings sync', 'Wi-Fi 設定の同期'), sync[data.sync]));
     parts.push(E('table', { 'class': 'table' }, fields));
 
-    const peers = (online ? data.peers : []).filter(p => p && typeof p.address === 'string' &&
-        /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(p.address));
+    const peers = (online ? data.peers : []).filter(isPeer);
     parts.push(E('h3', {}, t('Connected nodes', '接続中のノード')));
     if (peers.length && data.transport === 'ethernet')
         parts.push(E('table', { 'class': 'table' }, peers.map(p => row(t('MAC address', 'MAC アドレス'), p.address))));
     else if (peers.length)
         parts.push(E('table', { 'class': 'table' }, [
             row(t('MAC address', 'MAC アドレス'), t('Signal strength', '信号強度'), true),
-            ...peers.map(p => row(p.address, Number.isFinite(p.signal) && p.signal < 0
-                ? p.signal + ' dBm' : t('Unavailable', '不明')))
+            ...peers.map(p => row(p.address, signal(p)))
         ]));
     else
         parts.push(paragraph(t('No nodes connected.', '接続中のノードはありません。')));
-    if (admin && data.transport !== 'ethernet')
-        parts.push(paragraph(wiring));
+    if (data.role === 'satellite') {
+        parts.push(E('h3', {}, t('LAN ports', 'LAN ポート')));
+        if (data.ports === 'managed')
+            parts.push(E('table', { 'class': 'table' }, [
+                row('LAN1 / LAN3', t('Client devices only', '端末専用')),
+                row('LAN2', t('Local management', '子機の管理用')),
+                row('LAN4', data.slot === 1 ? t('Direct link to controller', '親機との直結用') : t('Reserved', '予約済み'))
+            ]));
+        else if (data.ports === 'local')
+            parts.push(paragraph(t('LAN1–3 are still local. To enable client access on a standard configuration, unplug LAN1 and LAN3, finish pending changes and restart this satellite.',
+                'LAN1～3 はまだ管理用です。標準構成で端末を接続するには、LAN1 と LAN3 を抜き、未適用の変更を反映してから子機を再起動してください。')));
+        else
+            parts.push(paragraph(t('Port status is unavailable. Keep LAN2 for local management.', 'ポートの状態を取得できません。子機の管理には LAN2 を使用してください。')));
+    }
     return E('div', {}, parts);
 }
 
 function confirmChange(command, button, submit) {
-    const pair = command === 'pair';
+    const pair = command === 'pair', add = command === 'add';
     const close = () => { ui.hideModal(); button.focus(); };
     const cancel = E('button', {
         type: 'button', 'class': 'btn cbi-button', 'data-modal-cancel': '1', click: close
     }, t('Cancel', 'キャンセル'));
     const proceed = E('button', {
-        type: 'button', 'class': 'btn cbi-button ' + (pair ? 'cbi-button-apply' : 'cbi-button-negative'),
+        type: 'button', 'class': 'btn cbi-button ' + ((pair || add) ? 'cbi-button-apply' : 'cbi-button-negative'),
         click: () => { close(); submit(); }
     }, labels[command]);
-    ui.showModal(pair ? t('Pair this router?', 'ペアリングしますか？') :
+    ui.showModal(add ? t('Add a satellite?', '子機を追加しますか？') : pair ? t('Pair this router?', 'ペアリングしますか？') :
         t('Leave the mesh?', 'メッシュから離脱しますか？'), [
-        E('p', {}, pair
+        E('p', {}, add ? invitation : pair
             ? t('Wi-Fi will disconnect briefly. Both routers will use the main router’s Wi-Fi names and passwords on all bands.',
                 'Wi-Fi が一時的に切断されます。全周波数帯で親機の Wi-Fi 名とパスワードを両方の機器に適用します。')
             : t('Wi-Fi will disconnect briefly. The controller keeps its current Wi-Fi names and passwords. The satellite restores its own settings.',
                 'Wi-Fi が一時的に切断されます。親機は現在の Wi-Fi 名とパスワードを引き続き使います。子機はペアリング前の設定に戻ります。')),
-        E('p', {}, disconnect),
+        E('p', {}, add ? privacy : disconnect),
+        ...(!pair && !add ? [ E('p', {}, t('Disconnect LAN1 and LAN3 on the satellite. Leaving on the controller removes all satellite registrations.',
+            '子機の LAN1 と LAN3 を抜いてください。親機で離脱すると、すべての子機の登録が解除されます。')) ] : []),
         ...(pair ? [ E('p', {}, wiring) ] : []),
         E('div', { 'class': 'right', keydown: ev => {
             if (ev.key === 'Tab') {
@@ -169,53 +236,64 @@ return view.extend({
         const body = E('div');
         const message = E('p', { role: 'status' });
         const controls = E('div');
-        const button = E('button', { type: 'button', 'class': 'btn cbi-button' });
-        let current, busy = false, serial = 0;
+        const buttons = new Map();
+        let current = [], busy = false, serial = 0, revision = 0;
 
         const update = next => {
             const cmd = commandFor(next);
-            if (cmd !== current)
-                message.textContent = '';
-            current = cmd;
+            const actions = admin && cmd ? [ cmd ] : [];
+            if (admin && cmd === 'leave' && next.role === 'controller' &&
+                next.can_add === true && next.satellites?.length && next.satellites.length < 3)
+                actions.unshift('add');
             dom.content(body, [ details(next, cmd, admin) ]);
-            if (cmd && admin && !button.parentNode) controls.appendChild(button);
-            else if (!cmd) button.remove();
-            button.disabled = busy || !cmd;
-            button.textContent = labels[cmd] || '';
-            button.classList.toggle('cbi-button-action', cmd === 'pair');
+            if (actions.join() === current.join())
+                return;
+            revision++;
+            message.textContent = '';
+            const focused = controls.contains(document.activeElement);
+            current = actions;
+            buttons.clear();
+            dom.content(controls, []);
+            for (const command of actions) {
+                const primary = command === 'pair' || command === 'add';
+                const button = E('button', {
+                    type: 'button', 'class': 'btn cbi-button' + (primary ? ' cbi-button-action' : '')
+                }, labels[command]);
+                button.disabled = busy;
+                button.addEventListener('click', () => {
+                    if (busy || !current.includes(command)) return;
+                    const opened = revision;
+                    if (command === 'cancel' || command === 'cancel-add') apply(command, opened);
+                    else confirmChange(command, button, () => apply(command, opened));
+                });
+                if (buttons.size) controls.appendChild(document.createTextNode(' '));
+                controls.appendChild(button);
+                buttons.set(command, button);
+            }
+            if (focused) buttons.get(current[0])?.focus();
         };
         const refresh = async () => {
             const request = ++serial;
             const next = await this.load();
-            if (request === serial)
-                update(next);
+            if (request === serial) update(next);
         };
-        const apply = async command => {
-            if (busy || !admin || command !== current)
+        const apply = async (command, opened) => {
+            if (busy || !admin || revision !== opened || !current.includes(command))
                 return;
             busy = true;
             ++serial;
-            button.disabled = true;
+            buttons.forEach(button => { button.disabled = true; });
             message.textContent = t('Request in progress…', '処理中です…');
             const result = await L.resolveDefault(action(command), null);
             await refresh();
             busy = false;
-            button.disabled = !current;
+            buttons.forEach(button => { button.disabled = false; });
             message.textContent = !result
                 ? t('Could not confirm the request. Check the router before trying again.',
                     '結果を確認できません。再試行する前に機器の状態を確認してください。')
                 : result.ok === true ? '' : reason(result.reason);
-            if (current)
-                button.focus();
+            (buttons.get(command) || buttons.get(current[0]))?.focus();
         };
-        if (admin) {
-            button.addEventListener('click', () => {
-                const cmd = current;
-                if (!cmd || busy) return;
-                if (cmd === 'cancel') apply(cmd);
-                else confirmChange(cmd, button, () => apply(cmd));
-            });
-        }
         update(data);
         poll.add(() => busy ? Promise.resolve() : refresh(), 5);
         return E('div', {}, [

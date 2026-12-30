@@ -1,0 +1,301 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Sourced by ln6001-mesh. Only the three paired client APs are eligible.
+# q/get, snapshot/valid and the update transaction come from mesh-config.
+roam_context() {
+    local mode
+    if [ -s "$saved/active" ]; then
+        [ "$(cat "$saved/active")" = "$role" ] || return 1
+    else
+        [ -s request ] && [ "$(cat request)" = "$role" ] || return 1
+    fi
+    mode=$(get wireless.lnback.mode) || return 1
+    case "$role:$clients:$mode" in
+        controller:lan:ap|satellite:lnleaf:sta) ;;
+        *) return 1;;
+    esac
+    [ "$(get wireless.lnback.network)" = lnmesh ] &&
+        [ "$(get wireless.lnback.mlo)" = 1 ] &&
+        [ "$(get wireless.lnback.encryption)" = sae ] &&
+        [ "$(get wireless.lnback.ieee80211w)" = 2 ] || return 1
+    bh=$(get wireless.lnback.key) || return 1
+    case "$bh" in *[!a-f0-9]*) return 1;; esac
+    [ "${#bh}" = 48 ]
+}
+
+# The public two-byte mobility domain is not a trust credential. Isolate
+# distinct client profiles even if their names or mobility domains collide.
+# The per-mesh seed is shared by all satellites. Never use the per-peer key,
+# a client passphrase alone, or the netifd fallback for R0KH/R1KH.
+roam_hash() { printf '%s\n' "$@" | sha256sum | cut -c1-64; }
+roam_identity() {
+    local ssid pass
+    ssid=$(get "$1.ssid") && pass=$(get "$1.key") || return 1
+    md=$(roam_hash 'LN6001 FT domain v1' "$bh" "$ssid" | cut -c1-4)
+    ft=$(roam_hash 'LN6001 FT holders v1' "$bh" "$ssid" "$pass")
+    tag=$(roam_hash 'LN6001 neighbors v1' "$ft")
+    [ "${#md}:${#ft}:${#tag}" = 4:64:64 ]
+}
+
+# Any explicit policy, including "off", belongs to the administrator.
+# Only replace a whole, unchanged set that this service installed.
+roam_policy() {
+    local a=$1 options
+    options=$(q show "$a") || return 1
+    printf '%s\n' "$options" | awk -F= '
+        {
+            sub(/^wireless\.[^.]+\./, "", $1)
+            if ($1 ~ /^(nasid|nas_identifier|r1_key_holder|rxkh_file|r0_key_lifetime|reassociation_deadline|rrm_.*|rkh_.*|ft_iface|hostapd_options|hostapd_bss_options|wpa_psk_file|sae_password_file|sae_password)$/) custom=1
+            if ($1 ~ /^(ieee80211k|ieee80211r|bss_transition|ft_psk_generate_local|ft_over_ds|pmk_r1_push|mobility_domain|r0kh|r1kh|ln6001_roam)$/) count++
+        }
+        END {print custom ? "custom" : (!count ? "new" : (count==10 ? "check" : "custom"))}'
+}
+roam_owned() {
+    local a=$1 name k
+    for name in ieee80211k ieee80211r bss_transition; do
+        [ "$(get "$a.$name")" = 1 ] || return 1
+    done
+    for name in ft_psk_generate_local ft_over_ds pmk_r1_push; do
+        [ "$(get "$a.$name")" = 0 ] || return 1
+    done
+    k=$(get "$a.r0kh") || return 1
+    k=${k##*,}
+    [ "${#k}" = 64 ] &&
+        [ "$(get "$a.r0kh")" = "ff:ff:ff:ff:ff:ff,*,$k" ] &&
+        [ "$(get "$a.r1kh")" = "00:00:00:00:00:00,00:00:00:00:00:00,$k" ] &&
+        [ "$(get "$a.ln6001_roam")" = "$(get "$a.mobility_domain").$(roam_hash 'LN6001 neighbors v1' "$k")" ]
+}
+
+roam_stage() {
+    local i a bh md ft tag policy
+    roam_context || return 1
+    # The satellite's first profile is staged later by set_profile().
+    if [ "$role" = satellite ] && [ ! -s "$saved/active" ] &&
+       [ "$(get wireless.default_radio0.disabled)" = 1 ]; then return 0; fi
+    snapshot | valid - || return 1
+    for i in 0 1 2; do
+        a=wireless.default_radio$i
+        [ "$(get "$a.ifname")" = "front$i" ] &&
+            [ -z "$(get "$a.mlo")$(get "$a.wds")" ] || continue
+        policy=$(roam_policy "$a") || return 1
+        case "$policy" in
+            new) ;;
+            check) roam_owned "$a" || continue;;
+            *) continue;;
+        esac
+        roam_identity "$a" || return 1
+        if [ "$policy" = check ]; then
+            [ "$(get "$a.ln6001_roam")" != "$md.$tag" ] || continue
+            q delete "$a.r0kh" && q delete "$a.r1kh" || return 1
+        fi
+        # hostapd derives a unique NAS-ID and R1KH-ID from each BSSID.
+        # Pull over the client bridge, using full 256-bit wildcard keys.
+        # Keep ordinary SAE/PSK associations and let clients decide to roam.
+        q batch >/dev/null <<EOF || return 1
+set $a.ieee80211k=1
+set $a.bss_transition=1
+set $a.ieee80211r=1
+set $a.ft_over_ds=0
+set $a.ft_psk_generate_local=0
+set $a.pmk_r1_push=0
+set $a.mobility_domain=$md
+add_list $a.r0kh='ff:ff:ff:ff:ff:ff,*,$ft'
+add_list $a.r1kh='00:00:00:00:00:00,00:00:00:00:00:00,$ft'
+set $a.ln6001_roam=$md.$tag
+EOF
+        roam_owned "$a" && [ "$(get "$a.ln6001_roam")" = "$md.$tag" ] || return 1
+    done
+    return 0
+}
+
+# Called on the controller's isolated leave copy. Preserve new/edited values
+# including extra manually configured key holders. Never copy mesh keys back.
+roam_uci() { uci -q -c "$roam_dir" -t "$roam_dir/delta" "$@"; }
+roam_restore() (
+    set -f
+    local roam_dir=$1 i a marker name value row key prefix rows
+    for i in 0 1 2; do
+        a=wireless.default_radio$i
+        marker=$(roam_uci get "$a.ln6001_roam") || continue
+        printf '%s\n' "$marker" | grep -Eq '^[0-9a-f]{4}\.[0-9a-f]{64}$' || continue
+        for name in ieee80211k ieee80211r bss_transition ft_over_ds ft_psk_generate_local pmk_r1_push mobility_domain; do
+            case "$name" in
+                ieee80211k|ieee80211r|bss_transition) value=1;;
+                mobility_domain) value=${marker%%.*};;
+                *) value=0;;
+            esac
+            [ "$(roam_uci get "$a.$name")" = "$value" ] || continue
+            roam_uci delete "$a.$name" || return 1
+        done
+        for name in r0kh r1kh; do
+            case "$name" in
+                r0kh) prefix='ff:ff:ff:ff:ff:ff,*,';;
+                r1kh) prefix='00:00:00:00:00:00,00:00:00:00:00:00,';;
+            esac
+            rows=$(roam_uci get "$a.$name") || continue
+            for row in $rows; do
+                key=${row##*,}
+                case "$key" in *[!0-9a-f]*) continue;; esac
+                [ "${#key}" = 64 ] && [ "$row" = "$prefix$key" ] &&
+                    [ "${marker#*.}" = "$(roam_hash 'LN6001 neighbors v1' "$key")" ] || continue
+                if [ "$rows" = "$row" ]; then
+                    roam_uci delete "$a.$name" || return 1
+                else
+                    printf "del_list %s.%s='%s'\n" "$a" "$name" "$row" | roam_uci batch >/dev/null || return 1
+                fi
+            done
+        done
+        roam_uci delete "$a.ln6001_roam" || return 1
+    done
+    return 0
+)
+
+# Inspect AKMs only. Do not log or save hostapd's configuration.
+roam_ready() {
+    local i a enc
+    for i in 0 1 2; do
+        a=wireless.default_radio$i
+        get "$a.ln6001_roam" >/dev/null || continue
+        [ "$(roam_policy "$a")" = check ] && roam_owned "$a" || continue
+        enc=$(get "$a.encryption") || return 1
+        hostapd_cli -i "front$i" get_config 2>/dev/null | awk -v enc="$enc" '
+            /^key_mgmt=/ {
+                sub(/^key_mgmt=/, "")
+                for (i=1;i<=NF;i++) seen[$i]=1
+            }
+            END {exit !(seen["SAE"] && seen["FT-SAE"] &&
+                (enc=="sae" || (seen["WPA-PSK"] && seen["FT-PSK"])))}' || return 1
+    done
+    return 0
+}
+
+# Retrofit saved pairs and rotate key holders after controller edits.
+# A late boot, pending LuCI apply or absent radio postpones the attempt.
+# Never loop over a failed reload of the same on-disk configuration.
+roam_upgrade() {
+    local file=/etc/config/wireless sum ready=0 n
+    [ -s "$saved/active" ] && [ ! -e request ] && [ ! -e updating ] &&
+        [ ! -e "$override/wireless" ] || return 0
+    sum=$(sha256sum "$file") || return 1
+    [ "$sum" != "${roam_checked:-}" ] || return 0
+    clean_uci && fronts_up && [ -z "$(q changes wireless)" ] || return 0
+    snapshot | valid - || return 0
+    mkdir -p "$override" && cp "$file" before && touch updating || return 1
+    if ! atomic before "$override/wireless"; then
+        rm -f before updating "$override/wireless.lnmesh-new"
+        return 1
+    fi
+    if ! roam_stage; then
+        q revert wireless || :
+        rm -f "$override/wireless" updating before
+        return 1
+    fi
+    if [ -z "$(q changes wireless)" ]; then
+        rm -f "$override/wireless" updating before
+        roam_checked=$sum
+        return 0
+    fi
+    if clean_uci && cmp -s before "$file" && q commit wireless && wifi reload; then
+        for n in $(seq 1 25); do
+            sleep 2
+            if fronts_up && roam_ready; then ready=1; break; fi
+        done
+    fi
+    if [ "$ready" != 1 ] || ! clean_uci || ! cmp -s before "$file" ||
+       ! atomic "$override/wireless" "$file"; then
+        roam_checked=$sum
+        abort_update || die wireless
+        return 1
+    fi
+    rm -f "$override/wireless" updating before || die wireless
+    roam_checked=$(sha256sum "$file")
+}
+
+# Three lines, front0 to front2. The pinned hostapd emits exactly 18 bytes
+# including the wide bandwidth subelement. Check the unicast BSSID,
+# operating class, primary channel and complete wire format before use.
+roam_parse() {
+    awk -v bytes="$1" '
+        {n+=length+1}
+        $0=="-" {next}
+        {
+            if (length!=101 || length($1)!=64 || length($2)!=36 ||
+                $0 !~ /^[0-9a-f]+ [0-9a-f]+$/) bad=1
+            id=substr($2,1,12)
+            if (id !~ /^.[02468ace]/ || id=="000000000000" || used[id]++) bad=1
+            band=substr($2,21,4)
+            if (NR==1 && band !~ /^5[134]0[1-9a-d]$/) bad=1
+            if (NR==2 && band!="8024") bad=1
+            if (NR==3 && band!="8525") bad=1
+            if (substr($2,27) !~ /^06030[0-4]..00$/) bad=1
+        }
+        END {exit (bad || NR!=3 || bytes!=n)}'
+}
+roam_read() {
+    local n payload
+    [ -f "$1" ] || return 1
+    n=$(wc -c <"$1") && [ "$n" -le 306 ] || return 1
+    payload=$(cat "$1") || return 1
+    printf '%s\n' "$payload" | roam_parse "$n" || return 1
+    printf '%s\n' "$payload"
+}
+roam_valid() { roam_read "$1" >/dev/null; }
+
+roam_own() {
+    local i a md ft tag msg nr mac bh
+    [ -s "$saved/active" ] && clean_uci && roam_context && snapshot | valid - || return 1
+    for i in 0 1 2; do
+        a=wireless.default_radio$i
+        if [ "$(get "$a.ifname")" != "front$i" ] || [ "$(roam_policy "$a")" != check ] ||
+           ! roam_owned "$a" || ! roam_identity "$a" ||
+           [ "$(get "$a.ln6001_roam")" != "$md.$tag" ]; then
+            echo -
+            continue
+        fi
+        msg=$(ubus -S call "hostapd.front$i" rrm_nr_get_own) || return 1
+        [ "$(printf '%s' "$msg" | jsonfilter -e '@.value[1]')" = "$(get "$a.ssid")" ] || return 1
+        nr=$(printf '%s' "$msg" | jsonfilter -e '@.value[2]' | tr A-F a-f)
+        mac=$(tr -d ':\n' <"/sys/class/net/front$i/address") || return 1
+        [ "${#mac}" = 12 ] && [ "${nr#"$mac"}" != "$nr" ] || return 1
+        printf '%s %s\n' "$tag" "$nr"
+    done
+}
+roam_local() {
+    local reports
+    reports=$(roam_own) || return 1
+    printf '%s\n' "$reports" | roam_parse "$((${#reports}+1))" || return 1
+    printf '%s\n' "$reports"
+}
+
+# Only live, authenticated reports from this mesh belong in the input.
+# Empty SSID/BSSID fields ask hostapd to use its own SSID and the NR's
+# BSSID. No client-supplied string enters the JSON sent to ubus.
+roam_neighbors() {
+    local local_nr rows file data i own wanted current list
+    [ "$#" -le 3 ] || return 1
+    # Reuse the same validated snapshot sent to the peers in this exchange.
+    if [ -n "${roam_snapshot:-}" ]; then
+        local_nr=$roam_snapshot
+    else
+        local_nr=$(roam_local) || return 1
+    fi
+    rows=$local_nr
+    for file in "$@"; do
+        data=$(roam_read "$file") || return 1
+        rows="$rows
+$data"
+    done
+    for i in 0 1 2; do
+        own=$(printf '%s\n' "$local_nr" | sed -n "$((i+1))p")
+        [ "$own" != - ] || continue
+        wanted=$(printf '%s\n' "$rows" | awk -v tag="${own% *}" -v nr="${own#* }" '
+            BEGIN {used[substr(nr,1,12)]=1}
+            $1==tag && !used[substr($2,1,12)]++ {print $2}' | sort)
+        data=$(ubus -S call "hostapd.front$i" rrm_nr_list) || return 1
+        current=$(printf '%s' "$data" | jsonfilter -e '@.list[*][2]' | tr A-F a-f | sort)
+        [ "$current" != "$wanted" ] || continue
+        list=$(printf '%s\n' "$wanted" | awk 'NF {printf "%s[\"\",\"\",\"%s\"]",sep,$0; sep=","}')
+        ubus -S call "hostapd.front$i" rrm_nr_set "{\"list\":[$list]}" >/dev/null || return 1
+    done
+    return 0
+}
