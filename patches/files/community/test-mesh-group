@@ -35,6 +35,7 @@ fi
 . "$lib/ln6001-mesh-config"
 . "$lib/ln6001-mesh-wire"
 . "$lib/ln6001-mesh-group"
+. "$lib/ln6001-mesh-guest"
 role=$1
 dir=$PWD
 tool=$tmp/transport
@@ -80,6 +81,12 @@ if [ "$role" = satellite ]; then
         cmp remote.nr "$tmp/node$slot/reports"
     fi
     set_path
+    if [ "$slot" = 1 ]; then
+        ip link add br-lnvisit type bridge
+        ip link set br-lnvisit up
+        ip link set visit5 master br-lnvisit up
+        visitor_path br-lnvisit
+    fi
     touch forwarding
     if [ "$slot" = 1 ] && [ -f private ]; then
         wire_addresses
@@ -92,11 +99,13 @@ if [ "$role" = satellite ]; then
         set_path
         test ! -e /sys/class/net/mesh-wifi/master
         test -e /sys/class/net/br-leaf/brif/mesh-eth
+        visitor_path br-lnvisit
         touch switched
         ready fallback
         wire_drop
         set_path
         test -e /sys/class/net/br-leaf/brif/mesh-wifi
+        visitor_path br-lnvisit
         touch returned
     fi
     ready finish
@@ -128,6 +137,21 @@ for n in 1 2 3; do
     cp local-mac "$leaf/saved/mld"
     echo "02:20:00:00:00:0$n" >"$leaf/local-mac"
     ip netns add "$leaf"
+    if [ "$n" = 1 ]; then
+        for side in guest gateway; do
+            ip netns add "$side"
+            ip -n "$side" link set lo up
+        done
+        ip -n "$leaf" link add visit5 type veth peer name eth0 netns guest
+        ip link add br-ln_guest type bridge
+        ip link set br-ln_guest up
+        ip link add guestgw type veth peer name eth0 netns gateway
+        ip link set guestgw master br-ln_guest up
+        for side in guest gateway; do ip -n "$side" link set eth0 up; done
+        ip -n guest addr add 192.168.72.100/24 dev eth0
+        ip -n gateway addr add 192.168.72.1/24 dev eth0
+        ip -n guest addr add 10.72.0.201/24 dev eth0
+    fi
     ip link add name "mlap10.sta$n" type veth peer name mlsta10 netns "$leaf"
     ip link set "mlap10.sta$n" master br-mesh up
     ip link set "mlap10.sta$n" mtu 1560
@@ -165,7 +189,15 @@ done
 links=live
 mac=$(cat saved/mld)
 set_path
+visitor_path br-ln_guest
+visitor_test() {
+    ip netns exec guest ping -q -W 2 -c 1 -s 1472 -M do 192.168.72.1 >/dev/null
+    if ip netns exec guest ping -q -W 1 -c 1 10.72.0.11 >/dev/null; then exit 1; fi
+    test ! -e /sys/class/net/br-uplink/brif/lnvisit1
+    echo 'PASS guest MTU 1500, no layer 2 path to private client'
+}
 ready leaf1/forwarding
+visitor_test
 alive() {
     ip netns exec "$1" ping -q -c 1 -W 1 -M do -s 1472 10.72.0.1 >/dev/null &&
     ip netns exec "$1" ping -6 -q -c 1 -W 1 -M do -s 1452 fd00:74::1 >/dev/null
@@ -206,7 +238,9 @@ if [ -f private ]; then
     wired=1
     set_path
     touch leaf1/cutover
+    visitor_path br-ln_guest
     ready leaf1/switched
+    visitor_test
     test ! -e /sys/class/net/mesh-wifi/master
     test -e /sys/class/net/br-uplink/brif/mesh-eth
     for n in 2 3; do
@@ -219,7 +253,9 @@ if [ -f private ]; then
     touch leaf1/fallback
     wire_drop
     set_path
+    visitor_path br-ln_guest
     ready leaf1/returned
+    visitor_test
     test ! -e /sys/class/net/mesh-eth
     for n in 1 2 3; do alive "c${n}3"; done
     echo 'PASS primary LAN4 cutover and wireless return with both additional satellites'

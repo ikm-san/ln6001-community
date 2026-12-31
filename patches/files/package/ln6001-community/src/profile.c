@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define STATE "/var/run/ln6001-mesh/"
@@ -100,6 +101,27 @@ static int report(SSL *tls, int serving)
 	return 0;
 }
 
+// The optional second byte travels in the same TLS record as the
+// acknowledgement. Older satellites read only 'Y'. Use boot time so
+// the first network time sync cannot invalidate a fresh measurement.
+static int acknowledge(SSL *tls)
+{
+	unsigned char ack[2] = { 'Y', 0 };
+	struct timespec now;
+	unsigned long stamp;
+	unsigned int mask;
+	int n = 1;
+	FILE *fp = fopen("/var/run/ln6001-internet", "r");
+	if (fp) {
+		if (fscanf(fp, "%lu %u", &stamp, &mask) == 2 && mask <= 3 &&
+		    !clock_gettime(CLOCK_BOOTTIME, &now) &&
+		    stamp <= now.tv_sec && now.tv_sec - stamp < 160)
+			ack[n++] = '0' + mask;
+		fclose(fp);
+	}
+	return SSL_write(tls, ack, n) == n;
+}
+
 // A successful download isn't evidence that the radios applied the profile.
 // Retain an atomic reference to precisely the acknowledged, immutable snapshot.
 static int publish(SSL *tls)
@@ -112,6 +134,25 @@ static int publish(SSL *tls)
 	frame[0] = n >> 8;
 	frame[1] = n;
 	if (n && SSL_write(tls, frame, n+2) == n+2 && receive(tls, &reply, 1)) {
+		/* Optional, separate from the original enrollment frame. */
+		if (reply == 'W' && !access("confirmed",F_OK) && !access("peer",F_OK)) {
+			unsigned char applied[LIMIT];
+			unlink(name);
+			if (link("visitor",name)) return 0;
+			n = load(name, frame+2);
+			int ok = n && receive(tls,applied,n) && !memcmp(applied,frame+2,n)
+				&& !rename(name,"visitor.ok");
+			unlink(name);
+			return ok && SSL_write(tls,"Y",1)==1;
+		}
+		if (reply == 'V' && !access("confirmed",F_OK) && !access("peer",F_OK)) {
+			unlink(name);
+			n = load("visitor", frame+2);
+			if (!n) return 0;
+			frame[0] = n >> 8;
+			frame[1] = n;
+			return SSL_write(tls, frame, n+2) == n+2;
+		}
 		if (reply == 'N' && !access("confirmed",F_OK) && !access("peer",F_OK)) {
 			unlink(name);
 			return report(tls,1);
@@ -127,7 +168,7 @@ static int publish(SSL *tls)
 					usleep(100000);
 				}
 			}
-			return SSL_write(tls, "Y", 1) == 1;
+			return acknowledge(tls);
 		}
 	}
 	unlink(name);
@@ -140,13 +181,29 @@ static int download(SSL *tls, int confirm)
 	if (!receive(tls, data, 2)) return 0;
 	int n = (data[0] << 8) | data[1];
 	if (!n || n >= LIMIT || !receive(tls, data, n)) return 0;
+	if (confirm==4) {
+		n = load("visitor",local);
+		return n && SSL_write(tls,"W",1)==1 && SSL_write(tls,local,n)==n &&
+			receive(tls,data,1) && data[0]=='Y';
+	}
+	if (confirm==3) {
+		if (SSL_write(tls,"V",1)!=1 || !receive(tls, data, 2)) return 0;
+		n = (data[0] << 8) | data[1];
+		return n>0 && n<LIMIT && receive(tls,data,n) &&
+			fwrite(data,1,n,stdout)==(size_t)n && !fflush(stdout);
+	}
 	if (confirm==2) return SSL_write(tls,"N",1)==1 && report(tls,0);
 	if (!confirm)
 		return SSL_write(tls, "G", 1) == 1 && fwrite(data, 1, n, stdout) == (size_t)n && !fflush(stdout);
 	if (load("current", local) != n || memcmp(data, local, n)) return 0;
 	if (load("public", local) != 44) return 0;
-	return SSL_write(tls, "A", 1) == 1 && SSL_write(tls, local, 44) == 44 &&
-	       receive(tls, data, 1) && data[0] == 'Y';
+	if (SSL_write(tls, "A", 1) != 1 || SSL_write(tls, local, 44) != 44)
+		return 0;
+	int got = SSL_read(tls, data, 2);
+	if (got < 1 || data[0] != 'Y') return 0;
+	if (got == 2 && data[1] >= '0' && data[1] <= '3')
+		putchar(data[1]);
+	return 1;
 }
 
 static int transfer(SSL_CTX *ctx, int fd, int serving, int confirm)
@@ -166,6 +223,8 @@ int main(int argc, char **argv)
 {
 	if (argc != 2 && argc != 3) return 2;
 	int serving = !strcmp(argv[1],"serve"), confirm = !strcmp(argv[1],"confirm");
+	if (!strcmp(argv[1],"visitor-ok")) confirm=4;
+	if (!strcmp(argv[1],"visitor")) confirm=3;
 	if (!strcmp(argv[1],"neighbors")) confirm=2;
 	int wired = argc == 3 && !strcmp(argv[2],"wired");
 	int radio = argc == 3 && (serving ?

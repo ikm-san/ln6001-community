@@ -1,65 +1,21 @@
-# LN6001 OpenWrt Community Firmware 261231 test results
+# LN6001 OpenWrt Community Firmware 270101 qualification
 
-## Installation and networking
+Two LN6001-JP routers ran the release candidate with these mesh services.
+Both upgraded through LuCI, satellite first, preserved the settings and pairing,
+acknowledged the new slot and retained the previous installation on the other slot.
+Both showed simultaneous 160 MHz and 320 MHz links after restart. Auto-IPoE
+reconnected. A Wi-Fi client on the satellite completed three HTTPS requests
+over each IP family and three full-size IPv4 probes over the wireless backhaul.
 
-Two LN6001-JP routers were upgraded from 261230 using LuCI with **Keep settings**
-checked, satellite first. Both acknowledged the new slot and retained their
-previous installation in the other slot. The mesh pairing and the three client
-Wi-Fi profiles survived the update. The routers reconnected on 5 and 6 GHz
-without another WPS press. Auto-IPoE reconnected automatically.
+Two controlled 160 → 80 → 160 MHz trials interrupted both IP families.
+The longest gaps were 10.5 and 10.15 seconds. Neither run lost packets in the
+last 40 seconds. This exercised a width change, not a simulated radar event.
 
-A computer on the satellite received its lease from the main router. It
-completed three IPv4 and three IPv6 HTTPS requests on each of three paths
-through the wireless backhaul, using 5 GHz Wi-Fi, LAN1 and LAN3 in turn.
-Full-size 1500-byte IPv4 packets from the Wi-Fi client reached both ends of
-the backhaul without fragmentation. LAN2 provided local management.
+On the same two routers, AI, IoT and guest IPv4 clients reached the internet
+over HTTPS. ICMP probes to live clients on the main LAN and the other two
+restricted networks were blocked in all nine directions. Cross-node guest
+checks used one Wi-Fi client and a separate endpoint on the satellite bridge.
+Two wireless clients on the same AP were not tested.
 
-## Roaming and additional satellites
-
-All three bands on both routers advertised fast transition and listed the
-expected neighbors. The test computer responded to transition requests but
-stayed on the same access point. Client handoffs and setups with more than
-one satellite were tested in simulation only. The
-[mesh guide](README.md#pairing-ln6001-routers) describes the setup.
-
-## SQM
-
-LuCI showed the WAN queue disabled with CAKE selected on both routers.
-In an isolated test on the main router, IPv4 over IPv6 and native IPv6
-shared the configured 2 Mbit/s upload and 4 Mbit/s download limits.
-Stopping SQM restored the original test queues. The live internet connection
-was excluded from this rate test.
-
-## Published 261230 baseline
-
-The following checks and limits refer to the two-node release only.
-
-### Installation and networking
-
-- Validate the factory and sysupgrade images against the same build and
-  the package list. Check that mwan3 and the LuCI app are installed and
-  that mwan3 stays off at startup.
-- For an update from 261228, use the sysupgrade image with **Keep settings**
-  selected. Compare the saved settings and confirm boot acknowledgement.
-- For Auto-IPoE, check the active connection after a restart. Test DNS and
-  separate IPv4 and IPv6 HTTPS connections from a client on the satellite.
-  The satellite WAN and both LAN4 ports must remain disconnected.
-
-### Coverage and limits
-
-The wireless tests cover two LN6001-JP units, 5 GHz and 6 GHz backhaul,
-three-band settings synchronization and recovery after a restart.
-Client association can survive an interruption in forwarding. A link
-transition or a controller restart can temporarily interrupt internet access.
-
-On a clean satellite installation, a deliberately interrupted Bluetooth
-exchange succeeded on the second short WPS press on the main router.
-The satellite stayed on the same boot within the original five-minute window.
-Upgrading the controller retained the pairing and all three Wi-Fi profiles.
-The satellite client passed DHCP, DNS, IPv4 and IPv6 HTTPS and ping checks
-with the satellite WAN disconnected.
-
-Independent wired throughput and live radar recovery remain unverified.
-The A/B checks use disposable storage for fault simulation. They cannot demonstrate recovery
-from every power interruption. For stock recovery, use the
-[specified Linksys image](release/ROLLBACK.md).
+The hardware results apply to the candidate before the final release label.
+The stock installation and return procedures carry forward from earlier releases.

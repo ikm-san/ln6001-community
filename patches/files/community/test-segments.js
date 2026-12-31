@@ -122,7 +122,7 @@ async function test() {
 	permission = false; assert.equal(await api.mod.handleSave(), false); permission = true;
 	assert.deepEqual(current,idle);
 	const next = await stage(idle.config,plan(idle,requests));
-	assert.equal(log.length,26); assert(log.slice(-3).every(row => row[1] === 'wireless'));
+	assert.equal(log.length,34); assert(log.slice(-4).every(row => row[1] === 'wireless'));
 	for (const pkg of Object.keys(idle.config))
 		for (const id of Object.keys(idle.config[pkg]))
 			assert.deepEqual(next.config[pkg][id],idle.config[pkg][id]);
@@ -135,10 +135,26 @@ async function test() {
 		assert.equal(network[id].ipaddr,'192.168.'+p.subnet+'.1'); assert.equal(network[id].delegate,'0');
 		assert(!network[id+'_br'].ports); assert.equal(network[id].device,network[id+'_br'].name);
 		assert.equal(dhcp[id].interface,id); assert.equal(dhcp[id].ignore,'0');
+		assert.equal(dhcp[id].dhcpv4,'server');
+		const legacy = JSON.parse(JSON.stringify(next));
+		delete legacy.config.dhcp[id].dhcpv4;
+		assert(!reserved(legacy.config,p));
+		assert(plan(legacy,requests).some(r => r[0] == 'dhcp' && r[1] == id && r[3].dhcpv4 == 'server'));
+		legacy.config.dhcp[id].dhcpv4 = 'disabled';
+		assert(reserved(legacy.config,p));
 		assert.equal(firewall[id].input,'REJECT'); assert.equal(firewall[id].forward,'REJECT');
 		assert.deepEqual(firewall[id].network,[id]); assert.equal(firewall[id+'_wan'].dest,'wan');
 		assert.equal(firewall[id+'_wan'].src,id); assert.equal(firewall[id+'_wan'].family,'ipv4');
 		assert.equal(firewall[id+'_dns'].dest_port,'53'); assert.equal(firewall[id+'_dhcp'].dest_port,'67');
+	}
+	const privateZones = ['ln_ai', 'ln_iot'];
+	assert.deepEqual(privateZones.map(id => next.config.network[id].ipaddr), ['192.168.74.1','192.168.71.1']);
+	for (const id of privateZones) {
+		const routes = Object.values(next.config.firewall).filter(r => r['.type'] === 'forwarding' && r.src === id);
+		assert.deepEqual(routes.map(r => r.dest), ['wan']);
+		assert.equal(next.config.network[id].device, 'br-' + id);
+		assert.equal(next.config.dhcp[id].ra, 'disabled');
+		assert.equal(next.config.dhcp[id].dhcpv6, 'disabled');
 	}
 	assert.deepEqual(plan(next,requests),[]);
 	const mode = s => ['ln_guest_wan','ln_guest_portal','ln_guest_consent'].map(k=>s.config.firewall[k].enabled).join('');
@@ -172,7 +188,7 @@ async function test() {
 	log=[]; current.radios.radio0.up = false;
 	const disabled = await stage(locked.config,plan(locked,off));
 	assert.equal(mode(disabled),'100');
-	assert(log.slice(0,3).every(row => row[1] === 'wireless'));
+	assert(log.slice(0,4).every(row => row[1] === 'wireless'));
 	assert.equal(disabled.config.wireless.ln_iot.disabled,'1');
 	assert.equal(disabled.config.dhcp.ln_iot.ignore,'1'); assert.equal(disabled.config.network.ln_iot.auto,'0');
 	assert.deepEqual(plan(disabled,off),[]);

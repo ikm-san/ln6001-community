@@ -151,6 +151,10 @@ roam_restore() (
 )
 
 # Inspect AKMs only. Do not log or save hostapd's configuration.
+# Allow the normal 50 s startup budget plus one 60 s CAC for a wide AP.
+front_attempts() {
+    if [ "$(get wireless.radio1.htmode)" = EHT160 ]; then echo 55; else echo 25; fi
+}
 roam_ready() {
     local i a enc
     for i in 0 1 2; do
@@ -196,7 +200,7 @@ roam_upgrade() {
         return 0
     fi
     if clean_uci && cmp -s before "$file" && q commit wireless && wifi reload; then
-        for n in $(seq 1 25); do
+        for n in $(seq 1 "$(front_attempts)"); do
             sleep 2
             if fronts_up && roam_ready; then ready=1; break; fi
         done
@@ -225,8 +229,9 @@ roam_parse() {
             if (id !~ /^.[02468ace]/ || id=="000000000000" || used[id]++) bad=1
             band=substr($2,21,4)
             if (NR==1 && band !~ /^5[134]0[1-9a-d]$/) bad=1
-            if (NR==2 && band!="8024") bad=1
-            if (NR==3 && band!="8525") bad=1
+            if (NR==2 && band!="8024" && band!="8124") bad=1
+            # 6 GHz operating classes 133, 134 and 137, primary 37.
+            if (NR==3 && band !~ /^(85|86|89)25$/) bad=1
             if (substr($2,27) !~ /^06030[0-4]..00$/) bad=1
         }
         END {exit (bad || NR!=3 || bytes!=n)}'

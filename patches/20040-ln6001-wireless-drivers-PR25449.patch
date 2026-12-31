@@ -1,5 +1,5 @@
 diff --git a/package/firmware/ipq-wifi/Makefile b/package/firmware/ipq-wifi/Makefile
-index 16c45df..e92fc4e 100644
+index 8efc744..c1cbf5c 100644
 --- a/package/firmware/ipq-wifi/Makefile
 +++ b/package/firmware/ipq-wifi/Makefile
 @@ -65,6 +65,7 @@ ALLWIFIBOARDS:= \
@@ -19,15 +19,15 @@ index 16c45df..e92fc4e 100644
  $(eval $(call generate-ipq-wifi-package,linksys_mr5500,Linksys MR5500))
  $(eval $(call generate-ipq-wifi-package,linksys_mr6350,Linksys MR6350))
 diff --git a/package/kernel/mac80211/Makefile b/package/kernel/mac80211/Makefile
-index d5342c5..0bdb19c 100644
+index 763cf3d..ff30d03 100644
 --- a/package/kernel/mac80211/Makefile
 +++ b/package/kernel/mac80211/Makefile
 @@ -12,7 +12,7 @@ PKG_NAME:=mac80211
  
  PKG_SOURCE_VERSION:=7.2
  PKG_VERSION:=$(subst -,_,$(PKG_SOURCE_VERSION))
--PKG_RELEASE:=25
-+PKG_RELEASE:=33
+-PKG_RELEASE:=26
++PKG_RELEASE:=34
  PKG_LICENSE:=GPL-2.0-only
  PKG_LICENSE_FILES:=COPYING
  

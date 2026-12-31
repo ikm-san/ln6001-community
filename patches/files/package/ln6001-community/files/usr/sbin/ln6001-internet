@@ -30,20 +30,49 @@ display() {
     done
 }
 
+# A bridged satellite has no routed uplink. Use only a recent report from
+# its authenticated controller. Never infer Internet access from association.
+umask 077
+mesh=/var/run/ln6001-mesh
+role=/etc/ln6001-mesh/active
+cache=/var/run/ln6001-internet
 last=unknown
 sleep 30
 while :; do
+    if [ "$(cat "$role" 2>/dev/null)" = satellite ]; then
+        state=red
+        now=$(cut -d. -f1 /proc/uptime)
+        if [ -r "$mesh/uplink" ] && read -r stamp mask <"$mesh/uplink"; then
+            case "$stamp" in
+                ''|*[!0-9]*) ;;
+                *)
+                    if [ "$stamp" -le "$now" ] && [ $((now-stamp)) -lt 60 ]; then
+                        case "$mask" in
+                            1) state=green ;;
+                            2) state=blue ;;
+                            3) state=white ;;
+                        esac
+                    fi ;;
+            esac
+        fi
+        display "$state"
+        last=unknown
+        sleep 10
+        continue
+    fi
     v4=0; v6=0
     reachable 4 1.1.1.1 9.9.9.9 && v4=1
     reachable 6 2606:4700:4700::1111 2620:fe::fe && v6=1
-    case "$v4$v6" in
-        11) state=white ;;
-        10) state=green ;;
-        01) state=blue ;;
-        00) state=red ;;
+    mask=$((v4+2*v6))
+    case "$mask" in
+        3) state=white ;;
+        1) state=green ;;
+        2) state=blue ;;
+        0) state=red ;;
     esac
     if [ "$state" = "$last" ]; then
         display "$state"
+        echo "$(cut -d. -f1 /proc/uptime) $mask" >"$cache.new" && mv "$cache.new" "$cache"
         sleep 120
     else
         last="$state"

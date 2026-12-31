@@ -66,6 +66,9 @@ first-boot window without instructing the user to press anything on the satellit
 [Status > Mesh](package/ln6001-community/files/www/luci-static/resources/view/status/ln6001-mesh.js)
 shows the current role, observed bands and connected nodes in native LuCI
 tables. Clear stale data when a refresh fails. Never display credentials.
+Show operating width for each active wireless band. Signal and TX/RX rates
+belong to the peer. Hide radio measurements on Ethernet and report missing
+readings explicitly. Rates describe the wireless link, not throughput.
 Keep the status RPC read-only. Each satellite has its own numbered rows
 with its observed bands or wired path. Show actual LAN port roles on the
 satellite and keep LAN2 available for management. An enrolled controller

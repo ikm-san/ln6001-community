@@ -1,75 +1,25 @@
-# LN6001 OpenWrt Community Firmware 261231
+# LN6001 OpenWrt Community Firmware 270101
 
-Based on OpenWrt SNAPSHOT (`30e256f721`) for the Linksys Velop WRT Pro 7 (LN6001 / MBE70WRT).
+## 日本語
 
-## New in 261231
+Linksys Velop WRT Pro 7（LN6001 / MBE70WRT）向けの OpenWrt SNAPSHOT（`396cb9911d`、Linux 6.18.71）ベースのファームウェアです。
 
-- SQM with CAKE is available in **Network → SQM QoS**. It starts disabled.
-  On the main router, check the WAN interface and set upload and download
-  rates in kbit/s before enabling the queue. Leave it off on satellites.
-- LN6001-JP supports up to three satellites and 802.11k/v/r roaming.
-  Each client decides when to move. Testing on physical routers covered
-  one satellite. See the [test results](../QUALIFICATION.md).
-- The satellite can now bridge wired clients on LAN1 and LAN3 to the main
-  network. Check **Status → Mesh** for the port assignments. LAN2 remains
-  the local management port. Only LAN4 on the first satellite can be
-  connected to LAN4 on the main router.
+- **メッシュ**　LN6001-JP では 5 GHz の 160 MHz と 6 GHz の 320 MHz を同時に使えます。LuCI の「ステータス → メッシュ」で各リンクの帯域幅、信号強度、リンク速度を確認できます。帯域幅の変更後に再接続するまでの時間を短縮しました。切り替え時には一時的に通信が途切れます。
+- **Wi-Fi の分離**　AI 機器用と IoT 機器用のネットワークを個別に作成できます。どちらも IPv4 でインターネットに接続でき、メイン LAN へのアクセスは遮断されます。ゲスト Wi-Fi はサテライトにも同期できます。
+- **Suricata IPS 0.2.4**　検査対象の LAN ゾーンを選択できます。IoT 機器だけを検査するには、LAN インターフェースの個別選択を解除し、LAN ゾーンで `IoT (ln_iot)` だけを選びます。適用後、メイン LAN が検査対象に含まれていないことを確認してください。
+- **インターネット LED**　白は IPv4 と IPv6、緑は IPv4 のみ、青は IPv6 のみです。赤はどちらにも接続できないか、最新の状態を取得できないことを示します。
 
-On LN6001-JP, the [recovery guide](ROLLBACK.md) covers the original Linksys
-1.2.0.15 image.
+純正ファームウェアからは `factory.bin` を使い、設定を引き継がずにインストールします。Community Firmware 261228、261230、261231 からは `sysupgrade.bin` を使い、設定を保持して更新します。メッシュではサテライトを先に更新し、再接続を確認してから親機を更新してください。
 
-The release includes Auto-IPoE 26.12.28, MAP-E support for an explicit WAN /64
-without prefix delegation, and Suricata IPS 0.2.3.
+## English
 
-## Installation and updates
+Built for the Linksys Velop WRT Pro 7 (LN6001 / MBE70WRT) on OpenWrt SNAPSHOT `396cb9911d` with Linux 6.18.71.
 
-For the first installation from stock Linksys firmware, select
-`-factory.bin` in LuCI and clear **Keep settings**. This clears the current
-configuration. For updates from Community Firmware 261228 or 261230,
-select the 261231 `-sysupgrade.bin` and leave **Keep settings** checked.
+- **Mesh** on LN6001-JP supports simultaneous 160 MHz on 5 GHz and 320 MHz on 6 GHz. **Status → Mesh** shows width, signal and negotiated link rates. Recovery is faster after width changes, though the change can still interrupt traffic. The 5 GHz link can fall back to 80 MHz if wide operation is unavailable. DFS checks still apply.
+- **Network → Wi-Fi Segments** lets you create separate AI and IoT networks. Each has IPv4 internet access and blocks access to the main LAN. Guest Wi-Fi can also sync to a satellite.
+- **Suricata IPS 0.2.4** lets you choose which LAN zones to inspect. For IoT-only inspection, clear individual LAN interface selections and choose only `IoT (ln_iot)` under LAN zones. Apply the settings and confirm the main LAN is absent from the active interfaces.
+- **Internet LED** shows white for dual stack, green for IPv4 only and blue for IPv6 only. Red means neither family responds or the status is stale.
 
-For an existing mesh, disconnect LAN1 and LAN3 and use LAN2 for satellite
-management. Update the satellite first. Once it reconnects, update the
-main router. Keep settings on both devices to preserve the pairing.
+From stock, install `factory.bin` with **Keep settings** off. From Community Firmware 261228, 261230 or 261231, use `sysupgrade.bin` with **Keep settings** on. Update the satellite first and confirm it reconnects before updating the controller.
 
-See the [installation guide](INSTALL.md) and [recovery guide](ROLLBACK.md).
-
-## Bluetooth mesh pairing (LN6001-JP)
-
-1. Place a freshly installed or factory-reset satellite next to the main router in a private area. Leave LAN4 unplugged on the main router and WAN, LAN1, LAN3 and LAN4 unplugged on the satellite.
-2. Within five minutes of the satellite’s first boot, briefly press WPS **once on the main router only**. The satellite joins automatically. Wi-Fi pauses while the settings are applied.
-3. Check **Status → Mesh** in LuCI. If the exchange was interrupted, wait for the attempt to end, then briefly press WPS on the main router again. Up to three join attempts share the original five minutes. A normal restart does not reopen the window.
-
-For each additional satellite, select **Add satellite** in **Status → Mesh**
-on the main router during the new satellite’s first five minutes, or hold
-WPS on the main router for 3–8 seconds and release. Pair one unit at a time.
-
-Bluetooth proximity cannot verify device ownership. Cancellation or competing controllers end discovery.
-
-See the [pairing guide](../README.md#pairing-ln6001-routers) for port roles, fixed channels and Ethernet backhaul. Traffic may pause during recovery.
-
-## Wireless
-
-The factory region controls Wi-Fi setup. The build keeps calibration,
-DFS channel checks, radar exclusions, 6 GHz preferred scanning channels
-and the ath12k transmit power correction. Fresh setup waits for
-radio discovery before applying the individual factory network settings.
-
-## Services
-
-- Multi-WAN (mwan3) and its LuCI controls remain installed. Startup is off
-  by default to avoid interfering with single-WAN Auto-IPoE. If you use
-  multiple WANs, review the policies and service state after upgrading.
-- Adblock starts off on clean installations. HaGeZi TIF Mini is selected.
-  The optional [TOFU Japanese filter](https://github.com/tofukko/filter)
-  is unchecked and subject to noncommercial terms. DNS filtering handles
-  whole domains only. Browser exceptions may behave differently.
-- The full profile includes Suricata. The four APKs have a separate matching source archive.
-  Inspection and blocking start off. Check time, available memory,
-  network selection and rule updates before enabling them. Traffic can
-  pass uninspected during an engine restart. A full queue can drop packets.
-- Transparent proxy support is present. Redirection requires a separate
-  proxy service and firewall policy.
-- The internet LED reports probe results. White means IPv4 and IPv6,
-  green means IPv4 only, blue means IPv6 only and red means neither.
-  ICMP filtering can affect the indication.
+[Installation and recovery / インストールと復旧](https://github.com/ikm-san/ln6001-lab) · [Source](https://github.com/ikm-san/ln6001-community/tree/270101) · [Suricata packages and matching source](https://github.com/ikm-san/openwrt-suricata/releases/tag/v0.2.4)

@@ -60,6 +60,25 @@ const privacy = t('Pair in a private area. Bluetooth proximity cannot verify who
 const signal = p => Number.isFinite(p.signal) && p.signal < 0 ? p.signal + ' dBm' : t('Unavailable', '不明');
 const isPeer = p => p && typeof p.address === 'string' && /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(p.address);
 
+function radioRows(data, bands) {
+    const rows = bands.map(band => {
+        const width = data.widths?.[band];
+        const valid = [20, 40, 80, 160, 320].includes(width) && (band === '6 GHz' || width <= 160);
+        return row(band, valid ? width + ' MHz' : t('Width unavailable', '帯域幅不明'));
+    });
+    return rows;
+}
+
+function peerRows(peer) {
+    const rows = [];
+    const rate = n => Number.isFinite(n) && n > 0 && n <= 100000 ? n.toLocaleString(ja ? 'ja-JP' : 'en-US') + ' Mbit/s' : t('Unavailable', '不明');
+    if (peer)
+        rows.push(row(t('Signal strength', '信号強度'), signal(peer)),
+            row(t('TX rate', '送信レート'), rate(peer.tx)),
+            row(t('RX rate', '受信レート'), rate(peer.rx)));
+    return rows;
+}
+
 function memberRows(data) {
     const rows = [];
     for (const m of data.satellites) {
@@ -72,9 +91,9 @@ function memberRows(data) {
         rows.push(row(title, path, true));
         if (online && peer) {
             rows.push(row(t('MAC address', 'MAC アドレス'), peer.address));
-            if (!wired)
-                rows.push(row(t('Signal strength', '信号強度'), signal(peer)));
         }
+        if (!wired)
+            rows.push(...radioRows(data, bands), ...peerRows(peer));
         if (online)
             rows.push(row(t('Wi-Fi settings sync', 'Wi-Fi 設定の同期'), sync[m.sync]));
     }
@@ -164,7 +183,7 @@ function details(data, command, admin) {
     ];
     const bands = ['5 GHz', '6 GHz'].filter(b => data.links.includes(b));
     if (online && data.transport === 'wireless' && bands.length)
-        fields.push(row(t('Active bands', '使用中の周波数帯'), bands.join(' / ')));
+        fields.push(...radioRows(data, bands));
     fields.push(row(t('Wi-Fi settings sync', 'Wi-Fi 設定の同期'), sync[data.sync]));
     parts.push(E('table', { 'class': 'table' }, fields));
 
@@ -173,10 +192,10 @@ function details(data, command, admin) {
     if (peers.length && data.transport === 'ethernet')
         parts.push(E('table', { 'class': 'table' }, peers.map(p => row(t('MAC address', 'MAC アドレス'), p.address))));
     else if (peers.length)
-        parts.push(E('table', { 'class': 'table' }, [
-            row(t('MAC address', 'MAC アドレス'), t('Signal strength', '信号強度'), true),
-            ...peers.map(p => row(p.address, signal(p)))
-        ]));
+        parts.push(E('table', { 'class': 'table' }, peers.flatMap(p => [
+            row(t('MAC address', 'MAC アドレス'), p.address),
+            ...peerRows(p)
+        ])));
     else
         parts.push(paragraph(t('No nodes connected.', '接続中のノードはありません。')));
     if (data.role === 'satellite') {

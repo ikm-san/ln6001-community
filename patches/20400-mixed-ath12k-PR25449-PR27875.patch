@@ -4,7 +4,16 @@ This single diff is against the OpenWrt driver after its stock patches.
 It includes the two attributed changes below, deferred startup on radios
 awaiting a channel list, native Wi-Fi framing on LN6001 and filtering
 of sibling and local AP beacon RSSI. Original trailers apply to their
-respective changes.
+respective changes. The local WMI lookup also tolerates concurrent link removal.
+
+Channel-context iteration
+-------------------------
+Adapted from the two iterator hunks of Miaoqing Pan's ath-next v4 3/7,
+"wifi: ath12k: fix ath12k_mac_op_change_vif_links() for active-link updates".
+https://lore.kernel.org/linux-wireless/20261225043704.3915154-4-miaoqing.pan@oss.qualcomm.com/
+Original Signed-off-by: Miaoqing Pan <miaoqing.pan@oss.qualcomm.com>
+The local shared filter also handles link_stop before valid_links changes.
+The rest of the active-links series is not included.
 
 6 GHz transmit power
 --------------------
@@ -99,7 +108,28 @@ Signed-off-by: Satoshi Ikeuchi <satosan.ikm@gmail.com>
  
  #include "mac.h"
  #include "core.h"
-@@ -9717,6 +9718,8 @@
+@@ -764,17 +765,14 @@
+ {
+ 	struct ath12k_vif_iter *arvif_iter = data;
+ 	struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(vif);
+-	unsigned long links_map = ahvif->links_map;
+ 	struct ath12k_link_vif *arvif;
+ 	u8 link_id;
+ 
+-	for_each_set_bit(link_id, &links_map, IEEE80211_MLD_MAX_NUM_LINKS) {
++	/* A concurrent unassign clears the RCU pointer before links_map. */
++	for (link_id = 0; link_id < IEEE80211_MLD_MAX_NUM_LINKS; link_id++) {
+ 		arvif = rcu_dereference(ahvif->link[link_id]);
+ 
+-		if (WARN_ON(!arvif))
+-			continue;
+-
+-		if (!arvif->is_created)
++		if (!arvif || !arvif->is_created)
+ 			continue;
+ 
+ 		if (arvif->vdev_id == arvif_iter->vdev_id &&
+@@ -9717,6 +9715,8 @@
  	return ret;
  }
  
@@ -108,24 +138,15 @@ Signed-off-by: Satoshi Ikeuchi <satosan.ikm@gmail.com>
  static int ath12k_mac_start(struct ath12k *ar)
  {
  	struct ath12k_hw *ah = ar->ah;
-@@ -9776,17 +9779,34 @@
+@@ -9776,17 +9776,34 @@
  
  	/* TODO: Do we need to enable ANI? */
  
--	ret = ath12k_reg_update_chan_list(ar, false);
 +	return ath12k_mac_finish_start(ar, true);
 +err:
 +	return ret;
 +}
- 
--	/* The ar state alone can be turned off for non supported country
--	 * without returning the error value. As we need to update the channel
--	 * for the next ar.
--	 */
--	if (ret) {
--		if (ret == -EINVAL)
--			ret = 0;
--		goto err;
++
 +/* A split radio can start with no permitted channels until the driver's
 + * country update has been applied. Defer only this case, never a firmware
 + * command failure. Retry the normal channel check before creating a vdev.
@@ -140,19 +161,29 @@ Signed-off-by: Satoshi Ikeuchi <satosan.ikm@gmail.com>
 +	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
 +
 +	ar->start_deferred = false;
-+	ret = ath12k_reg_update_chan_list(ar, false);
+ 	ret = ath12k_reg_update_chan_list(ar, false);
+-
+-	/* The ar state alone can be turned off for non supported country
+-	 * without returning the error value. As we need to update the channel
+-	 * for the next ar.
+-	 */
+-	if (ret) {
+-		if (ret == -EINVAL)
+-			ret = 0;
+-		goto err;
+-	}
 +	if (ret == -ENODATA) {
 +		ar->start_deferred = true;
 +		ath12k_info(ab, "pdev %u start deferred, no permitted channels\n",
 +			    pdev->pdev_id);
 +		return initial ? 0 : -EAGAIN;
- 	}
++	}
 +	if (ret)
 +		return ret;
  
  	ar->num_started_vdevs = 0;
  	ar->num_created_vdevs = 0;
-@@ -10006,6 +10026,7 @@
+@@ -10006,6 +10023,7 @@
  	}
  	spin_unlock_bh(&ar->data_lock);
  
@@ -160,10 +191,11 @@ Signed-off-by: Satoshi Ikeuchi <satosan.ikm@gmail.com>
  	rcu_assign_pointer(ar->ab->pdevs_active[ar->pdev_idx], NULL);
  
  	synchronize_rcu();
-@@ -10401,6 +10422,25 @@
+@@ -10400,6 +10418,25 @@
+ 	bool dp_peer_created = false;
  
  	lockdep_assert_wiphy(hw->wiphy);
- 
++
 +	/* Scan, fixed channel and ROC all create vdevs here. Firmware
 +	 * responses cannot be routed until the pdev has been published.
 +	 */
@@ -182,11 +214,57 @@ Signed-off-by: Satoshi Ikeuchi <satosan.ikm@gmail.com>
 +		ath12k_info(ab, "pdev %u completed deferred start\n",
 +			    ar->pdev->pdev_id);
 +	}
-+
+ 
  	/* In NO_VIRTUAL_MONITOR, its necessary to restrict only one monitor
  	 * interface in each radio
- 	 */
-@@ -12053,7 +12093,7 @@
+@@ -11490,6 +11527,28 @@
+ 	struct ath12k *ar;
+ };
+ 
++static unsigned long ath12k_mac_chanctx_links(struct ieee80211_vif *vif)
++{
++	struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(vif);
++	unsigned long links = ahvif->links_map;
++	u8 id;
++
++	lockdep_assert_wiphy(ahvif->ah->hw->wiphy);
++
++	if (!ieee80211_vif_is_mld(vif))
++		return links;
++
++	/* Link teardown clears link_conf before updating valid_links.
++	 * Releasing the channel can re-enter both iterators in between.
++	 */
++	links &= vif->valid_links;
++	for_each_set_bit(id, &links, IEEE80211_MLD_MAX_NUM_LINKS)
++		if (!rcu_access_pointer(vif->link_conf[id]))
++			links &= ~BIT(id);
++
++	return links;
++}
++
+ static void
+ ath12k_mac_change_chanctx_cnt_iter(void *data, u8 *mac,
+ 				   struct ieee80211_vif *vif)
+@@ -11503,7 +11562,7 @@
+ 
+ 	lockdep_assert_wiphy(ahvif->ah->hw->wiphy);
+ 
+-	links_map = ahvif->links_map;
++	links_map = ath12k_mac_chanctx_links(vif);
+ 	for_each_set_bit(link_id, &links_map, IEEE80211_MLD_MAX_NUM_LINKS) {
+ 		arvif = wiphy_dereference(ahvif->ah->hw->wiphy, ahvif->link[link_id]);
+ 		if (WARN_ON(!arvif))
+@@ -11538,7 +11597,7 @@
+ 
+ 	lockdep_assert_wiphy(ahvif->ah->hw->wiphy);
+ 
+-	links_map = ahvif->links_map;
++	links_map = ath12k_mac_chanctx_links(vif);
+ 	for_each_set_bit(link_id, &links_map, IEEE80211_MLD_MAX_NUM_LINKS) {
+ 		arvif = wiphy_dereference(ahvif->ah->hw->wiphy, ahvif->link[link_id]);
+ 		if (WARN_ON(!arvif))
+@@ -12053,7 +12112,7 @@
  	start_freq = ath12k_mac_get_6ghz_start_frequency(&ctx->def);
  	pwr_reduction = bss_conf->pwr_reduction;
  
@@ -195,7 +273,7 @@ Signed-off-by: Satoshi Ikeuchi <satosan.ikm@gmail.com>
  		is_tpe_present = true;
  		num_pwr_levels = arvif->reg_tpc_info.num_pwr_levels;
  	} else {
-@@ -12242,6 +12282,7 @@
+@@ -12242,6 +12301,7 @@
  		ath12k_warn(ab,
  			    "no transmit power envelope match client power type %d\n",
  			    client_type);
@@ -203,7 +281,7 @@ Signed-off-by: Satoshi Ikeuchi <satosan.ikm@gmail.com>
  		return;
  	}
  
-@@ -12281,6 +12322,8 @@
+@@ -12281,6 +12341,8 @@
  				   i, tpc_info->tpe[i]);
  		}
  	}
@@ -212,7 +290,7 @@ Signed-off-by: Satoshi Ikeuchi <satosan.ikm@gmail.com>
  }
  
  int
-@@ -14553,15 +14596,20 @@
+@@ -14553,15 +14615,20 @@
  			ath12k_mac_cleanup_iface_comb(radio[i].iface_combinations);
  
  		kfree(wiphy->radio);
@@ -234,7 +312,7 @@ Signed-off-by: Satoshi Ikeuchi <satosan.ikm@gmail.com>
  	struct wiphy_radio *radio;
  	int n_combinations = 1;
  	struct ath12k *ar;
-@@ -14600,10 +14648,18 @@
+@@ -14600,10 +14667,18 @@
  
  	/* there are multiple radios */
  
@@ -254,7 +332,7 @@ Signed-off-by: Satoshi Ikeuchi <satosan.ikm@gmail.com>
  	}
  
  	for_each_ar(ah, ar, i) {
-@@ -14626,6 +14682,8 @@
+@@ -14626,6 +14701,8 @@
  
  		radio[i].iface_combinations = comb;
  		radio[i].n_iface_combinations = 1;
@@ -263,7 +341,7 @@ Signed-off-by: Satoshi Ikeuchi <satosan.ikm@gmail.com>
  	}
  
  	ret = ath12k_mac_setup_global_iface_comb(ah, radio, ah->num_radio, combinations);
-@@ -14637,6 +14695,8 @@
+@@ -14637,6 +14714,8 @@
  
  	wiphy->radio = radio;
  	wiphy->n_radio = ah->num_radio;
@@ -272,17 +350,17 @@ Signed-off-by: Satoshi Ikeuchi <satosan.ikm@gmail.com>
  
  out:
  	wiphy->iface_combinations = combinations;
-@@ -14653,6 +14713,9 @@
+@@ -14652,6 +14731,9 @@
+ 		ath12k_mac_cleanup_iface_comb(radio[i].iface_combinations);
  
  	kfree(radio);
- 
++
 +err_free_addresses:
 +	kfree(addresses);
-+
+ 
  err_free_combinations:
  	kfree(combinations);
- 
-@@ -14791,6 +14854,7 @@
+@@ -14791,6 +14873,7 @@
  	int ret, i, j;
  	u32 ht_cap = U32_MAX, antennas_rx = 0, antennas_tx = 0;
  	bool is_6ghz = false, is_raw_mode = false, is_monitor_disable = false;
@@ -290,7 +368,7 @@ Signed-off-by: Satoshi Ikeuchi <satosan.ikm@gmail.com>
  	u8 *mac_addr = NULL;
  	u8 mbssid_max_interfaces = 0;
  
-@@ -14800,7 +14864,15 @@
+@@ -14800,7 +14883,15 @@
  		u32 ht_cap_info = 0;
  
  		pdev = ar->pdev;
@@ -307,7 +385,7 @@ Signed-off-by: Satoshi Ikeuchi <satosan.ikm@gmail.com>
  			ether_addr_copy(ar->mac_addr, pdev->mac_addr);
  		} else {
  			ether_addr_copy(ar->mac_addr, ar->ab->mac_addr);
-@@ -14846,10 +14918,13 @@
+@@ -14846,10 +14937,13 @@
  	wiphy->available_antennas_rx = antennas_rx;
  	wiphy->available_antennas_tx = antennas_tx;
  
@@ -322,7 +400,7 @@ Signed-off-by: Satoshi Ikeuchi <satosan.ikm@gmail.com>
  	if (ret) {
  		ath12k_err(ab, "failed to setup interface combinations: %d\n", ret);
  		goto err_complete_cleanup_unregister;
-@@ -14879,7 +14954,12 @@
+@@ -14879,7 +14973,12 @@
  	ieee80211_hw_set(hw, REPORTS_LOW_ACK);
  	ieee80211_hw_set(hw, NO_VIRTUAL_MONITOR);
  

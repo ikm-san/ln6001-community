@@ -1,14 +1,14 @@
-# Building LN6001 OpenWrt Community Firmware 261231
+# Building LN6001 OpenWrt Community Firmware
 
-The release version is `r0-30e256f-sqm1-261231`.
+Community Firmware 270101 uses OpenWrt SNAPSHOT `396cb9911d` and Linux 6.18.71.
 For installation, use the [installation and update guide](release/INSTALL.md).
 See the [test results](QUALIFICATION.md) for coverage and limitations.
 Both profiles include transparent proxy support. The full profile includes
-Suricata IPS 0.2.3.
+Suricata IPS 0.2.4.
 
 ## Source and local inputs
 
-Start with [OpenWrt 30e256f](https://github.com/openwrt/openwrt/commit/30e256f721a7e7ffed75de6f1e62d9d33ccde2f2)
+Start with [OpenWrt 396cb99](https://github.com/openwrt/openwrt/commit/396cb9911d3bb5602696c0963861c1ebc3672c72)
 and the changes in this tree. Use the standard OpenWrt build prerequisites on
 Linux. When using WSL, build on the Linux filesystem with only absolute
 Linux directories in PATH. Windows paths containing spaces can break the
@@ -37,11 +37,20 @@ blank root account. Keep local console recovery available.
 Test a built image with `./community/test-firstboot` on a Linux host with
 Bubblewrap, QEMU user emulation and Python 3 with the crypt module.
 
+## Internet light
+
+White means both IP families responded, green means IPv4 only, blue means
+IPv6 only and red means neither responded or no recent status is available.
+The controller checks two destinations per family and waits for two matching
+samples. A bridged satellite uses the last authenticated controller report.
+It clears a stale report after one minute. This indicates uplink reachability.
+A client can still have a separate DNS or forwarding problem.
+
 ## Profiles and services
 
 The Community release `ikm-san/ln6001-community` at `packages-v1` supplies
 Auto-IPoE 26.12.28 and the matching board data. The full profile also uses
-the four packages from `ikm-san/openwrt-suricata` at `v0.2.3`.
+[Suricata IPS v0.2.4](https://github.com/ikm-san/openwrt-suricata/releases/tag/v0.2.4).
 The firmware build needs no Suricata source checkout.
 
 | Profile | Download packages | Configure |
@@ -83,9 +92,19 @@ queue, forwarding can continue without inspection. Check status in LuCI.
 Both profiles include the LuCI tools for Wi-Fi Segments, ad blocking,
 dynamic DNS, multiple WANs, UPnP, IPsec and Tailscale. They also include
 WireGuard, OpenVPN, ZeroTier and network diagnostics. Configure only
-the services you use. Wi-Fi Segments can stage separate guest, IoT
-and work networks. Validate isolation with real clients on each network
+the services you use. Wi-Fi Segments can stage separate guest, IoT,
+AI and work networks. Validate isolation with real clients on each network
 before relying on it. Mesh is opt-in.
+
+For separate AI and IoT Wi-Fi, enable each profile in Wi-Fi Segments.
+IoT uses `192.168.71.0/24` and AI uses `192.168.74.0/24`. Each bridge has
+its own DHCP range. Only IPv4 Internet forwarding and router DNS and DHCP
+are enabled. The profiles do not change Ethernet port assignments.
+
+For IoT-only inspection, clear individual LAN interface selections and choose only `IoT (ln_iot)` under LAN zones. Apply the settings and confirm the main LAN is absent from the active interfaces.
+Select IDS for alerts or IPS to also block selected signatures. Check the
+active interfaces after applying. The selected zones also limit optional
+router DNS inspection. Unselected networks retain their firewall policy.
 
 The image includes mwan3 and its LuCI controls. Startup is disabled by
 default so a single WAN can establish IPv6 and MAP-E. For multiple WANs,
@@ -321,8 +340,26 @@ WPA2/WPA3 mixed mode with optional management frame protection.
    the local management network. Check the page before using either port.
 3. Change Wi-Fi names and passwords on the controller. Allow the satellite
    to reconnect before checking all three bands. Keep the private
-   backhaul settings unchanged. The paired profile uses 80 MHz channels
-   with primary channels 36 and 37 on 5 and 6 GHz respectively.
+   backhaul settings unchanged. On 5 GHz the mesh prefers 160 MHz on
+   channel 36 when channels 52–64 are eligible for DFS. Allow time for
+   radar checks on each node. The 80 MHz fallback keeps channel 36.
+   Check that an established 6 GHz link can carry traffic during CAC.
+   On 6 GHz the mesh uses PSC channel 37. Each node selects 320, 160
+   or 80 MHz once during pairing, using its
+   radio capabilities and the permitted JP channel block. Check the
+   actual width on both nodes with `iw dev`. Rebooting or upgrading
+   preserves the width preference. The Mesh page shows each active
+   channel width and the rates reported for the peer. Rates are not additive.
+   If the 5 GHz AP reports a persistent disabled state after pairing, the
+   service can retry once at 80 MHz without changing the stored preference.
+   A running CAC, missing status or a busy channel alone cannot trigger it.
+
+   Keep the paired primary channels fixed. Passive surveys on the two test
+   routers reported little or no airtime for the upper 5 GHz subchannels.
+   A measurement on channel 36 cannot rank the full 160 MHz block. Independent
+   channel selection could strand a satellite during a radar check. Prefer
+   wired backhaul where congestion persists. Never shorten CAC or clear a
+   radar non-occupancy period to recover a wider link.
 4. Connect LAN4 on the controller to LAN4 on the **first satellite**.
    Check that both pages report Ethernet. Unplug the cable and check that
    Wi-Fi takes over. The two paths must never forward at the same time.
@@ -392,7 +429,7 @@ local inputs or verifying their checksums conveys no redistribution grant.
 For a release, retain the matching source revisions, local changes, feed
 patches, build configuration and build instructions for the exact release.
 
-Link the [matching Suricata source](https://github.com/ikm-san/openwrt-suricata/releases/download/v0.2.3/matching-source.tar.gz) with the release. Retain patches, notices, configuration and build instructions.
+Link the matching Suricata source with the release. Retain patches, notices, configuration and build instructions.
 Keep the two separately supplied package versions and checksums paired
 with the release. The development profile can be built without
 the four Suricata packages.

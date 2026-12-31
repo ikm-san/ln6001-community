@@ -88,6 +88,41 @@ print('PASS ',total,' fixed-channel client AP cases\n');
     subprocess.run([UCODE, test], check=True)
 
 
+    # Check the actual netifd setup branch and hostapd CSA guard together.
+    wifi = (ROOT / "package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh").read_text()
+    start = wifi.index("if (iso == 'JP' && config.band == '5g'")
+    block = wifi[start:wifi.index("\n\t}", start)].replace("system([", "check_radio([")
+    widths = src[src.index("const CHWIDTH_FREQ_INFO_WIDTH"):src.index("function iface_freq_info(")]
+    dfs = src[src.index("function iface_channel_is_dfs("):src.index("function iface_csa_check(")]
+    test.write_text(widths + dfs + r"""
+let blocked = false;
+function check_radio(args) {
+    if (index(args[2], 'mesh_160') < 0) die('missing DFS check');
+    return blocked ? 1 : 0;
+}
+function setup(iso, config, configs) {
+""" + block + r"""
+}
+for (let name in ['mlap10','front1','mlsta10','other']) {
+    for (let unavailable in [false,true]) {
+        blocked = unavailable;
+        let config = {band:'5g', channel:'36', htmode:'EHT160'};
+        setup('JP', config, [config, {ifname:name}]);
+        let paired = name != 'other';
+        if ((config.chanlist?.[0] == '36') != paired ||
+            config.htmode != (paired && unavailable ? 'EHT80' : 'EHT160'))
+            die('mesh width or channel constraint');
+    }
+}
+for (let pair in [[5180,1,false],[5180,2,true],[5260,1,true],[6135,2,false]]) {
+    if (!!iface_channel_is_dfs({frequency:pair[0],data:['eht_oper_chwidth='+pair[1]]}) != pair[2])
+        die('wrong DFS classification');
+}
+print('PASS 5 GHz mesh setup, non-occupancy fallback and wide CSA guard\n');
+""")
+    subprocess.run([UCODE, test], check=True)
+
+
 def executable(path, body):
     path.write_text("#!/bin/sh\nset -eu\n" + body)
     path.chmod(0o700)
@@ -128,10 +163,14 @@ case "$3" in
     wireless.default_radio?.network) echo lnleaf;;
     wireless.radio1.channel) if [ "$mode" = dfs ]; then echo 116; else echo 36; fi;;
     wireless.radio2.channel) echo 37;;
-    wireless.radio?.htmode) echo EHT80;;
+    wireless.radio1.htmode) case "$mode" in wide5|cac|outage160|prolonged) echo EHT160;; invalid5) echo EHT320;; *) echo EHT80;; esac;;
+    wireless.radio2.htmode) case "$mode" in wide6) echo EHT160;; full6) echo EHT320;; invalid6) echo HE160;; *) echo EHT80;; esac;;
     wireless.radio?.country) echo JP;;
     *) exit 1;;
 esac
+""")
+    executable(work / "hostapd_cli", r"""
+if [ "$mode" = cac ]; then echo state=DFS; else echo state=ENABLED; fi
 """)
     executable(work / "wpa_cli", r"""
 [ "$1" = -i ] && [ "$2" = mlsta10 ] || exit 1
@@ -140,7 +179,7 @@ case "$1" in
     -a) exec /bin/sleep 12;;
     get) [ "$2" = freq_list ] && echo '5180 6135';;
     status)
-        if [ "$mode" = outage ] && [ "$(cat tick)" -ge 2 ]; then echo wpa_state=SCANNING; else echo wpa_state=COMPLETED; fi
+        if [ "$mode" = prolonged ] && [ "$(cat tick)" -ge 2 ]; then echo wpa_state=DISCONNECTED; elif { [ "$mode" = outage ] || [ "$mode" = outage160 ]; } && [ "$(cat tick)" -ge 2 ]; then echo wpa_state=SCANNING; else echo wpa_state=COMPLETED; fi
         if [ "$mode" = insecure ]; then echo key_mgmt=WPA-PSK; else echo key_mgmt=SAE; fi;;
     scan) echo "$*" >>actions; echo OK;;
     bss)
@@ -155,13 +194,17 @@ esac
     executable(work / "sleep", r"""
 n=$(($(cat tick)+1))
 echo "$n" >tick
+if [ "$mode" = prolonged ]; then
+    echo "$((100+2*n)).0 0.0" >proc/uptime
+    if [ "$n" -gt 2 ]; then [ "$n" -le 9 ]; exit $?; fi
+fi
 case "$n" in
     1) ;;
     2)
         case "$mode" in
             full|solo5|solo6) ;;
-            outage) echo 0x0 >"$dev/active_links";;
-            lost5) rm "$links/link-0/addr"; echo 0x2 >"$dev/active_links";;
+            outage|outage160|prolonged) echo 0x0 >"$dev/active_links";;
+            lost5|wide5|cac|outage160|prolonged) rm "$links/link-0/addr"; echo 0x2 >"$dev/active_links";;
             partial) echo 0x1 >"$dev/active_links";;
             *) rm "$links/link-1/addr"; echo 0x1 >"$dev/active_links";;
         esac;;
@@ -172,8 +215,7 @@ case "$n" in
     *) exit 1;;
 esac
 """)
-    modes = "full solo5 solo6 wrongpeer unpaired mesh dfs insecure outage partial unknown malformed stale spontaneous lost5 lost6 failed".split()
-    scan = "scan freq=5180,6135"
+    modes = "full solo5 solo6 wrongpeer unpaired mesh dfs insecure outage outage160 prolonged partial unknown malformed stale spontaneous lost5 lost6 failed wide5 wide6 full6 invalid6 invalid5 cac".split()
     state = work / "var/run/ln6001-mesh"
     state.mkdir()
     (state / "affiliates").write_text(f"5180 {A}\n6135 {B}\n")
@@ -193,13 +235,17 @@ esac
         proc = subprocess.run([script], env=env, cwd=work, text=True, capture_output=True, timeout=8)
         actions = (work / "actions").read_text().splitlines()
         expected = []
-        if mode == "outage":
+        scan = "scan freq=6135" if mode in ("outage160", "prolonged", "wide5") else "scan freq=5180,6135"
+        if mode == "prolonged":
+            # Poll at +0,2,4,6,8,10,12,14. Fast retries end after +4.
+            expected = [scan + " only_new=1"] * 4
+        if mode in ("outage", "outage160"):
             expected = [scan + " only_new=1"]
         if mode in ("stale", "unknown", "malformed", "spontaneous"):
             expected = [scan]
-        if mode in ("lost5", "lost6", "failed", "solo5", "solo6"):
-            expected = [scan, "roam " + (A if mode in ("lost5","solo6") else B)]
-        rc = int(mode in ("unpaired", "wrongpeer", "mesh", "dfs", "insecure"))
+        if mode in ("lost5", "lost6", "failed", "solo5", "solo6", "wide6", "full6", "wide5"):
+            expected = [scan, "roam " + (A if mode in ("lost5","solo6","wide5") else B)]
+        rc = int(mode in ("unpaired", "wrongpeer", "mesh", "dfs", "insecure", "invalid5", "invalid6"))
         if proc.returncode != rc or actions != expected or (work / "var/run/ln6001-mlo").exists():
             raise RuntimeError((mode, proc.returncode, actions, proc.stdout, proc.stderr))
     state = work / "var/run/ln6001-mlo"
@@ -219,4 +265,3 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="mlo-") as temp:
         ap_test(Path(temp))
         station_test(Path(temp))
-

@@ -1,0 +1,160 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Optional guest network. A separate VXLAN shares the authenticated
+# transport but has no port on the private or management bridges.
+visitor_valid() {
+    LC_ALL=C awk '
+        /[[:cntrl:]\047\\]/ { bad=1 }
+        NR==1 && (length<1 || length>32) { bad=1 }
+        NR==2 && (length<8 || length>63 || /[^ -~]/) { bad=1 }
+        END { exit (bad || NR!=2) }' "$1" && [ "$(wc -l <"$1")" -eq 2 ]
+}
+visitor_close() {
+    local dev="lnvisit$slot" index
+    [ -s "owns-$dev" ] || return 0
+    index=$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null || :)
+    if [ -n "$index" ] && [ "$index" = "$(cut -d' ' -f1 "owns-$dev")" ]; then
+        ip link set "$dev" down && ip link del "$dev" || return 1
+    fi
+    rm -f "owns-$dev"
+}
+visitor_path() {
+    local br="$1" dev="lnvisit$slot" ns="$radio_ns" port=49764 link=lnframe
+    local src=169.254.240.13 dst=169.254.240.14 index id
+    if [ "$wired" = 1 ]; then
+        ns=lnmesh; port=49763; link=lnwg; src=$inner; dst=$remote
+    elif [ "$role" = satellite ]; then
+        src=169.254.240.14; dst=169.254.240.13
+    fi
+    id=$(stat -Lc %i "/var/run/netns/$ns") || return 1
+    index=$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null || :)
+    if [ -n "$index" ] && [ -e "/sys/class/net/$br/brif/$dev" ] &&
+        [ "$(cat "owns-$dev" 2>/dev/null)" = "$index $id" ]; then return 0; fi
+    visitor_close && [ ! -e "/sys/class/net/$dev" ] || return 1
+    ip -n "$ns" link add "$dev" type vxlan id "$((1731+slot))" dev "$link" \
+        local "$src" remote "$dst" dstport "$port" nolearning || return 1
+    if ! ip -n "$ns" link set "$dev" netns 1; then
+        ip -n "$ns" link del "$dev" || :
+        return 1
+    fi
+    index=$(cat "/sys/class/net/$dev/ifindex") && echo "$index $id" >"owns-$dev" &&
+    echo 1 >"/proc/sys/net/ipv6/conf/$dev/disable_ipv6" &&
+    ip link set "$dev" mtu 1500 master "$br" &&
+    { [ "$role" != controller ] || bridge link set dev "$dev" isolated on; } &&
+    ip link set "$dev" up
+}
+visitor_source() {
+    local w=wireless.ln_guest ap found=0
+    [ "$(get "$w.disabled")" = 0 ] && [ "$(get "$w.network")" = ln_guest ] &&
+    [ "$(get "$w.device")" = radio1 ] && [ "$(get "$w.mode")" = ap ] &&
+    [ "$(get "$w.isolate")" = 1 ] && [ "$(get "$w.encryption")" = sae-mixed ] &&
+    [ "$(get "$w.ieee80211w")" = 1 ] && [ "$(get network.ln_guest.device)" = br-ln_guest ] &&
+    [ "$(get network.ln_guest.ipaddr)" = 192.168.72.1 ] &&
+    [ "$(get firewall.ln_guest.input):$(get firewall.ln_guest.forward)" = REJECT:REJECT ] &&
+    nft list chain inet fw4 input_ln_guest | grep -q reject &&
+    nft list chain inet fw4 forward_ln_guest | grep -q reject || return 1
+    for ap in /sys/class/net/br-ln_guest/brif/*; do
+        case "${ap##*/}" in lnvisit[123]) continue;; esac
+        [ -e "$ap" ] && [ -d "/sys/class/net/${ap##*/}/phy80211" ] &&
+            bridge link set dev "${ap##*/}" isolated on || return 1
+        found=1
+    done
+    [ "$found" = 1 ] && get "$w.ssid" && get "$w.key"
+}
+visitor_publish() {
+    local node="$1" tmp="$1/visitor.next"
+    if ! visitor_source >"$tmp" || ! visitor_valid "$tmp"; then echo off >"$tmp"; fi
+    if ! cmp -s "$tmp" "$node/visitor"; then
+        visitor_close || return 1
+        rm -f "$node/visitor.ok"
+        mv "$tmp" "$node/visitor" || return 1
+    else
+        rm -f "$tmp"
+    fi
+    if [ "$2" = applied ] && visitor_valid "$node/visitor" && cmp -s "$node/visitor" "$node/visitor.ok"; then
+        visitor_path br-ln_guest
+    else
+        visitor_close
+    fi
+}
+# Only create a bridge when a saved satellite first needs one. Keep its
+# router stack disabled. The controller owns DHCP, DNS and portal policy.
+visitor_network() {
+    if ! get network.lnvisit >/dev/null && ! get network.lnvisitbr >/dev/null &&
+        ! get firewall.lnvisit >/dev/null && [ ! -e /sys/class/net/br-lnvisit ]; then
+        q batch >/dev/null <<'EOF' || return 1
+set firewall.lnvisit=zone
+set firewall.lnvisit.name=lnvisit
+add_list firewall.lnvisit.network=lnvisit
+set firewall.lnvisit.input=REJECT
+set firewall.lnvisit.forward=REJECT
+set firewall.lnvisit.output=REJECT
+set network.lnvisitbr=device
+set network.lnvisitbr.type=bridge
+set network.lnvisitbr.name=br-lnvisit
+set network.lnvisitbr.bridge_empty=1
+set network.lnvisitbr.ipv6=0
+set network.lnvisit=interface
+set network.lnvisit.device=br-lnvisit
+set network.lnvisit.proto=none
+set network.lnvisit.delegate=0
+commit firewall
+commit network
+EOF
+        ubus call network reload >/dev/null && /etc/init.d/firewall reload >/dev/null || return 1
+    fi
+    [ "$(get network.lnvisit.device)" = br-lnvisit ] &&
+    [ "$(get network.lnvisit.proto)" = none ] && [ "$(get network.lnvisitbr.ipv6)" = 0 ] &&
+    [ -z "$(get network.lnvisitbr.ports)" ] && [ -d /sys/class/net/br-lnvisit/bridge ] &&
+    [ -z "$(ip -o addr show dev br-lnvisit)" ] &&
+    nft list chain inet fw4 input_lnvisit | grep -q reject &&
+    nft list chain inet fw4 forward_lnvisit | grep -q reject
+}
+visitor_apply() {
+    local w=wireless.lnvisit ssid key
+    if get "$w" >/dev/null; then
+        [ "$(get "$w.network")" = lnvisit ] && [ "$(get "$w.ifname")" = visit5 ] || return 1
+    fi
+    if [ "$(cat visitor)" = off ]; then
+        visitor_close || return 1
+        get "$w" >/dev/null || return 0
+        q delete "$w" && q commit wireless && wifi reload
+        return
+    fi
+    visitor_valid visitor && visitor_network || return 1
+    { IFS= read -r ssid; IFS= read -r key; } <visitor || return 1
+    if [ "$(get "$w.ssid")" != "$ssid" ] || [ "$(get "$w.key")" != "$key" ]; then
+        visitor_close && clean_uci || return 1
+        q batch >/dev/null <<EOF || return 1
+set wireless.lnvisit=wifi-iface
+set wireless.lnvisit.mode=ap
+set wireless.lnvisit.device=radio1
+set wireless.lnvisit.network=lnvisit
+set wireless.lnvisit.ifname=visit5
+set wireless.lnvisit.ssid='$ssid'
+set wireless.lnvisit.key='$key'
+set wireless.lnvisit.encryption=sae-mixed
+set wireless.lnvisit.ieee80211w=1
+set wireless.lnvisit.isolate=1
+set wireless.lnvisit.disabled=0
+commit wireless
+EOF
+        wifi reload || return 1
+        return 1
+    fi
+    [ "$(get "$w.encryption"):$(get "$w.ieee80211w"):$(get "$w.isolate")" = sae-mixed:1:1 ] &&
+    [ -e /sys/class/net/br-lnvisit/brif/visit5 ] &&
+    hostapd_cli -i visit5 status | grep -qx state=ENABLED &&
+    transfer_profile visitor-ok >/dev/null && visitor_path br-lnvisit
+}
+visitor_poll() {
+    [ -f "$saved/active" ] && [ ! -e request ] || return 0
+    if [ "$role" = controller ]; then
+        visitor_publish . "$sync" || visitor_close
+    elif [ "$transport" = none ] || [ "$sync" != applied ]; then
+        visitor_close
+    elif [ $((tick%5)) = 0 ] && clean_uci; then
+        transfer_profile visitor >visitor.tmp && mv visitor.tmp visitor &&
+            visitor_apply || visitor_close
+    fi
+}

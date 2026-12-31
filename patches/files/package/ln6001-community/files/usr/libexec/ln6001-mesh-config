@@ -36,13 +36,70 @@ regional() {
     [ "$(get prplmesh.config.enabled)" = 0 ] &&
     [ "$(get wireless.radio0.country):$(get wireless.radio1.country):$(get wireless.radio2.country)" = JP:JP:JP ] &&
     [ "$(get wireless.radio0.band):$(get wireless.radio1.band):$(get wireless.radio2.band)" = 2g:5g:6g ] &&
-    [ "$(iw reg get | grep -c '^country JP: DFS-JP')" = 3 ] &&
-    iw phy wl0 info | awk '
-        $1=="*" && $3=="MHz" && $2+0~/^(5180|5200|5220|5240|6115|6135|6155|6175)$/ {
-            if (/disabled|no IR|radar detection/ || !/dBm/) bad=1
-            ok[$2+0]=1
+    mesh_mode=$(mesh_width)
+}
+
+# Require a non-DFS 80 MHz base. Channel 37 is a PSC in all three 6 GHz blocks.
+mesh_width() {
+    local rules modes phy
+    rules=$(iw reg get) || return 1
+    modes=$(jsonfilter -i /etc/board.json -e '@.wlan.*.info.bands["6G"].modes[*]') || modes=
+    phy=$(iw phy wl0 info) || return 1
+    printf '%s\n' "$rules" "$modes" "$phy" | awk '
+        /^country / { domain++; if ($2!="JP:" || $3!="DFS-JP") bad=1 }
+        $1~/^\([0-9]+$/ && $2=="-" && $4=="@" && $5~/^[0-9]+\),$/ {
+            if (/NO-IR|NO-EHT|DFS|NO-80MHZ/) next
+            lo=substr($1,2)+0
+            if (lo<=6105 && $3+0>=6265 && $5+0>=160 && !/NO-160MHZ/) {
+                wide[domain]=1
+                if (lo<=5945 && $5+0>=320 && !/NO-320MHZ/) full[domain]=1
+            }
         }
-        END { for(i in ok) count++; exit(bad || count!=8) }'
+        /^EHT(160|320)$/ { mode[$1]=1 }
+        $1=="*" && $3=="MHz" {
+            f=$2+0
+            if (seen[f]++ || /disabled|no IR|radar detection|no EHT|no 80MHz/ || !/dBm/) limit[f]=0
+            else limit[f]=/no 160MHz/ ? 80 : (/no 320MHz/ ? 160 : 320)
+        }
+        function usable(first,last,width, f) {
+            for(f=first; f<=last; f+=20) if(limit[f]<width) return 0
+            return 1
+        }
+        END {
+            if (bad || domain!=3 || !usable(5180,5240,80) || !usable(6115,6175,80)) exit 1
+            # Both global and self-managed radio rules must cover the block.
+            if (mode["EHT320"] && full[1] && (full[2] || full[3]) && usable(5955,6255,320))
+                print "EHT320"
+            else if (mode["EHT160"] && wide[1] && (wide[2] || wide[3]) && usable(6115,6255,160))
+                print "EHT160"
+            else print "EHT80"
+        }'
+}
+# The upper half of the 36-64 block needs radar detection. "usable"
+# means hostapd must perform CAC. Never alter the kernel DFS state.
+mesh_160() {
+    [ ! -e "${dir:-/var/run/ln6001-mesh}/force80" ] || return 1
+    local channels
+    jsonfilter -i /etc/board.json -e '@.wlan.*.info.bands["5G"].modes[*]' |
+        grep -Fxq EHT160 || return 1
+    iw phy wl0 info | grep -q 'radar detect widths:.*160 MHz' || return 1
+    channels=$(iw phy wl0 channels) || return 1
+    printf '%s\n' "$channels" | awk '
+        $1=="*" { f=$2+0; seen[f]++ }
+        f>=5180 && f<=5320 {
+            if (tolower($0) ~ /disabled|no ir|no eht|unavailable/) bad=1
+            if ($1=="Channel" && $2=="widths:" && / VHT160( |$)/) wide[f]=1
+            if ($1=="Radar" && $2=="detection") radar[f]=1
+            if ($1=="DFS" && $2=="state:" && $3~/^(usable|available)$/) dfs[f]=1
+            if ($1=="DFS" && $2=="CAC" && $3=="time:" && $4==60000 && $5=="ms") cac[f]=1
+        }
+        END {
+            for (f=5180; f<=5320; f+=20) {
+                if (seen[f]!=1 || !wide[f]) exit 1
+                if (f<5260 ? radar[f] : (!radar[f] || !dfs[f] || !cac[f])) exit 1
+            }
+            exit bad
+        }'
 }
 # One frame per band. Never interpret profile fields as options or shell code.
 valid() {
@@ -83,7 +140,7 @@ eligible() {
     [ ! -e /sys/class/net/lnwg ] || die port
     ip -4 route show match 169.254.240.0/28 | grep -qv '^default ' && die busy
     [ "$(get network.lan.device)" = br-lan ] && [ -d /sys/class/net/br-lan/bridge ] || die unsupported
-    for s in lnmesh lnmeshbr lnleaf lnleafbr lnprofile lnwire lnwiredev lnhandshake; do
+    for s in lnvisit lnvisitbr lnmesh lnmeshbr lnleaf lnleafbr lnprofile lnwire lnwiredev lnhandshake; do
         ! get "network.$s" >/dev/null && ! get "firewall.$s" >/dev/null || die busy
     done
     [ "$(uci -q show wireless | grep -c '=wifi-iface$')" = 3 ] || die unsupported
@@ -153,7 +210,8 @@ release_port() {
 purge_session() {
     rm -rf original delta node2 node3
     rm -f join.mld leaf.mld invitation joined add cancel-add *.nr reports
-    rm -f ble-result private peer public profile confirmed frame addresses affiliates sent-* incoming secret status next check previous pending current before candidate
+    rm -f visitor visitor.tmp visitor.next visitor.ok
+    rm -f force80 uplink uplink.new ble-result private peer public profile confirmed frame addresses affiliates sent-* incoming secret status next check previous pending current before candidate
     rm -f request owner
 }
 rollback_pair() {
@@ -334,7 +392,7 @@ leave_pair() {
                 restore_radio
                 continue
             fi
-            for s in lnmesh lnmeshbr lnleaf lnleafbr lnprofile lnwire lnwiredev lnhandshake; do
+            for s in lnvisit lnvisitbr lnmesh lnmeshbr lnleaf lnleafbr lnprofile lnwire lnwiredev lnhandshake; do
                 uci -q -c "$tmp" -t "$tmp/delta" delete "$f.$s" || :
             done
             if [ "$f" = network ]; then
@@ -406,7 +464,7 @@ apply_profile() {
             fi
         fi
         if set_profile incoming; then
-            for _ in $(seq 1 25); do
+            for _ in $(seq 1 "$(front_attempts)"); do
                 sleep 2
                 if fronts_up && roam_ready; then ready=1; break; fi
             done

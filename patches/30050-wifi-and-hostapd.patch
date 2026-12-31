@@ -1,13 +1,13 @@
 diff --git a/package/network/config/wifi-scripts/Makefile b/package/network/config/wifi-scripts/Makefile
-index da7cfa6..0ed9070 100644
+index f41a4f2..c844bd3 100644
 --- a/package/network/config/wifi-scripts/Makefile
 +++ b/package/network/config/wifi-scripts/Makefile
 @@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
  
  PKG_NAME:=wifi-scripts
  PKG_VERSION:=1.0
--PKG_RELEASE:=12
-+PKG_RELEASE:=13
+-PKG_RELEASE:=13
++PKG_RELEASE:=15
  PKG_LICENSE:=GPL-2.0
  
  PKG_MAINTAINER:=Felix Fietkau <nbd@nbd.name>
@@ -15,7 +15,7 @@ diff --git a/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless
 index 3f79ed2..d088ab1 100755
 --- a/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
 +++ b/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
-@@ -208,6 +208,32 @@ function setup() {
+@@ -208,6 +208,45 @@ function setup() {
  	delete config.hwmode;
  
  	validate('device', config);
@@ -44,6 +44,19 @@ index 3f79ed2..d088ab1 100755
 +		config.ieee80211d = true;
 +		if (config.band == '5g')
 +			config.ieee80211h = true;
++		// Keep DFS selection on the paired primary. Recheck non-occupancy
++		// on each setup, even if the saved profile still requests 160 MHz.
++		if (iso == 'JP' && config.band == '5g' && config.channel == 36 &&
++		    config.htmode == 'EHT160') {
++			for (let c in configs) {
++				if (index(['front1', 'mlap10', 'mlsta10'], c.ifname) < 0)
++					continue;
++				config.chanlist = ['36'];
++				if (system(['sh', '-c', '. /usr/libexec/ln6001-mesh-config && mesh_160']))
++					config.htmode = 'EHT80';
++				break;
++			}
++		}
 +	}
  	setup_phy(data.phy, data.config, data.data);
  
@@ -103,7 +116,7 @@ index da5d097..35301e8 100644
  			defaults = null;
  
 diff --git a/package/network/services/hostapd/Makefile b/package/network/services/hostapd/Makefile
-index 708271d..3c22653 100644
+index 708271d..2d19fd0 100644
 --- a/package/network/services/hostapd/Makefile
 +++ b/package/network/services/hostapd/Makefile
 @@ -5,7 +5,7 @@
@@ -111,17 +124,18 @@ index 708271d..3c22653 100644
  
  PKG_NAME:=hostapd
 -PKG_RELEASE:=6
-+PKG_RELEASE:=9
++PKG_RELEASE:=12
  
  PKG_SOURCE_URL:=https://w1.fi/hostap.git
  PKG_SOURCE_PROTO:=git
 diff --git a/package/network/services/hostapd/files/hostapd.uc b/package/network/services/hostapd/files/hostapd.uc
 --- a/package/network/services/hostapd/files/hostapd.uc
 +++ b/package/network/services/hostapd/files/hostapd.uc
-@@ -5,6 +5,35 @@
+@@ -4,6 +4,35 @@
+ import { wdev_remove, is_equal, vlist_new, phy_is_fullmac, phy_open, wdev_set_radio_mask, wdev_set_up, macaddr_keep, macaddr_sync, macaddr_sync_defer, macaddr_sync_entry, macaddr_release_defer, macaddr_mbssid, mld_prev_match } from "common";
  
  let ubus = libubus.connect(null, 60);
- 
++
 +// Only a supervised mesh satellite can keep its fixed AP during a
 +// backhaul gap. Never start an AP, change channels or handle a DFS event.
 +function ln6001_hold_ap(config, iface, previous, args)
@@ -150,17 +164,64 @@ diff --git a/package/network/services/hostapd/files/hostapd.uc b/package/network
 +			access('/sys/class/net/br-leaf/brif/' + name) &&
 +			access('/sys/class/net/br-mesh/brif/mlsta10'));
 +}
-+
+ 
  function ex_handler(e)
  {
- 	e = split(`${e}\n${e.stacktrace[0].context}`, '\n');
-@@ -2633,6 +2662,9 @@
- 			if (!iface)
- 				return 0;
+@@ -1121,6 +1150,10 @@
+ {
+ 	let freq = radio.frequency;
  
-+			if (ln6001_hold_ap(config, iface, hostapd.data.apsta_freq[phy], req.args))
++	// A 160 MHz block starting on 36 also occupies DFS channels 52-64.
++	if (freq == 5180 && radio_freq_info_width(radio) == 2)
++		return true;
++
+ 	/* 5 GHz DFS sub-bands; 2.4 GHz and 6 GHz have no radar channels */
+ 	return freq && ((freq >= 5250 && freq <= 5330) ||
+ 	                (freq >= 5490 && freq <= 5730));
+@@ -1377,6 +1410,14 @@
+ 	let phy = phydev.name;
+ 
+ 	if (!old_config)
++		return false;
++
++	// A satellite follows frequency but still needs to apply its AP width.
++	// On the controller avoid CSA during a sibling link restart or CAC.
++	if (radio_freq_info_width(config.radio) != radio_freq_info_width(old_config.radio) &&
++	    ((config.radio.channel_follow && index(['front1', 'front2'], config.bss[0]?.ifname) >= 0) ||
++	     length(filter(config.bss, (b) => b.mld_ap && b.ifname == 'mlap10'))) &&
++	    trim(readfile('/tmp/sysinfo/board_name') || '') == 'linksys,ln6001')
+ 		return false;
+ 
+ 	let prev_macaddr_bss = bss_list_prev_macaddr(config.bss, old_config.bss);
+@@ -1878,6 +1919,21 @@
+ // where hostapd keeps the link.
+ function iface_link_reload_start(name, phydev, config, old_config)
+ {
++	// ath12k cannot delete an individual link STA. End the backhaul
++	// association before either vdev goes away, then restart immediately.
++	for (let prev in old_config?.bss ?? []) {
++		if (!prev.mld_ap || prev.ifname != 'mlap10' ||
++		    trim(readfile('/tmp/sysinfo/board_name') || '') != 'linksys,ln6001')
++			continue;
++
++		let bss = hostapd.bss[name]?.[prev.ifname];
++		if (bss && match(bss.ctrl('STA-FIRST') || '', /^[0-9a-f:]{17}\n/i)) {
++			bss.ctrl('DEAUTHENTICATE ff:ff:ff:ff:ff:ff reason=3');
++			hostapd.printf('Disconnected mesh before AP link restart');
++		}
++		return false;
++	}
++
+ 	let reload = { phydev, config, old_config, links: {} };
+ 	let wait_ms = 0;
+ 
+@@ -2631,6 +2687,9 @@
+ 
+ 			let iface = hostapd.interfaces[phy];
+ 			if (!iface)
 +				return 0;
 +
++			if (ln6001_hold_ap(config, iface, hostapd.data.apsta_freq[phy], req.args))
+ 				return 0;
+ 
  			if (!req.args.up) {
- 				delete hostapd.data.apsta_freq[phy];
- 				hostapd.data.apsta_stopped[phy] = true;

@@ -11,7 +11,8 @@
 const profiles = [
 	{ id: 'ln_iot', title: _('IoT'), band: '2g', subnet: 71, encryption: 'psk2+ccmp', security: 'WPA2' },
 	{ id: 'ln_guest', title: _('Guest'), band: '5g', subnet: 72, encryption: 'sae-mixed', security: 'WPA2/WPA3' },
-	{ id: 'ln_work', title: _('Work'), band: '5g', subnet: 73, encryption: 'sae', security: 'WPA3' }
+	{ id: 'ln_work', title: _('Work'), band: '5g', subnet: 73, encryption: 'sae', security: 'WPA3' },
+	{ id: 'ln_ai', title: _('AI'), band: '5g', subnet: 74, encryption: 'sae-mixed', security: 'WPA2/WPA3' }
 ];
 
 const getRadios = rpc.declare({
@@ -86,7 +87,7 @@ function records(p, enabled, device, ssid, key, portal) {
 			delegate: '0', auto: on
 		} ],
 		[ 'dhcp', id, 'dhcp', {
-			interface: id, start: '100', limit: '120', leasetime: '12h', ignore: off,
+			interface: id, start: '100', limit: '120', leasetime: '12h', ignore: off, dhcpv4: 'server',
 			ra: 'disabled', dhcpv6: 'disabled', ndp: 'disabled'
 		} ],
 		[ 'wireless', id, 'wifi-iface', {
@@ -111,6 +112,10 @@ function reserved(config, p) {
 	const id = p.id, br = 'br-' + id, w = config.wireless[id];
 	const rows = records(p, w?.disabled == '0', w?.device, w?.ssid, w?.key,
 		config.firewall.ln_guest_portal?.enabled == '1');
+	// Earlier profiles relied on an implicit IPv4 server. Only accept
+	// that exact shape, then stage the explicit option on the next save.
+	if (config.dhcp[id] && config.dhcp[id].dhcpv4 == null)
+		delete rows.find(r => r[0] == 'dhcp')[3].dhcpv4;
 	if (rows.some(([ pkg, name ]) => config[pkg][name]) && !matches(config, rows))
 		return true;
 

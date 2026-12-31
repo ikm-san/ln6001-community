@@ -320,7 +320,12 @@ roam_neighbors peer4 peer2 peer3
     print("PASS live same-profile neighbors, three peers, deduplication, no-op refresh, expiry")
 
     good = frame(2).encode()
-    bad = [good[:-1], good + b"\n", b"-\n-\n-\n-\n", b"\n", b"x" * 307, good + b"\x00",
+    (ap / "wide").write_bytes(good.replace(b"8024", b"8124").replace(b"022a00", b"033200"))
+    run(ap, "roam_valid wide")
+    for op, width in [(b"8625", b"032f00"), (b"8925", b"001f00")]:
+        (ap / "wide").write_bytes(good.replace(b"8525", op).replace(b"022700", width))
+        run(ap, "roam_valid wide")
+    bad = [good.replace(b"8024", b"8224"), good.replace(b"8525", b"8725"), good[:-1], good + b"\n", b"-\n-\n-\n-\n", b"\n", b"x" * 307, good + b"\x00",
            good.replace(b"02334455", b"zz334455", 1), good.replace(b"0202334455", b"0302334455", 1),
            good.replace(b"8024", b"8028"), good.replace(b"8525", b"8526"),
            good.replace(b"0603", b"0604"), good.replace(b"020233445501", b"020233445500"),

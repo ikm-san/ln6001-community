@@ -31,8 +31,8 @@
  
  PKG_NAME:=adblock
  PKG_VERSION:=4.6.0
--PKG_RELEASE:=1
-+PKG_RELEASE:=3
+-PKG_RELEASE:=3
++PKG_RELEASE:=4
  PKG_LICENSE:=GPL-3.0-or-later
  PKG_MAINTAINER:=Dirk Brenken <dev@brenken.org>
  
@@ -145,11 +145,9 @@
  			.finally(L.bind(function(btn) {
 --- a/luci/modules/luci-base/po/ja/base.po
 +++ b/luci/modules/luci-base/po/ja/base.po
-@@ -16498,3 +16498,12 @@ msgstr ""
- #: modules/luci-mod-network/htdocs/luci-static/resources/view/network/switch-vlan.js:926
- msgid "… and %d more."
+@@ -11836,4 +11836,13 @@
  msgstr ""
-+
+ 
 +msgid "Restore Linksys firmware?"
 +msgstr "Linksys 純正ファームウェアに戻しますか？"
 +
@@ -158,3 +156,6 @@
 +
 +msgid "Restore stock"
 +msgstr "純正に戻す"
++
+ #~ msgid ""
+ #~ "Configures the minimum delegated prefix length assigned to a requesting "

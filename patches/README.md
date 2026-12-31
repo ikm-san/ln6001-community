@@ -1,6 +1,6 @@
 # LN6001 patch series
 
-The base is [OpenWrt 30e256f721](https://github.com/openwrt/openwrt/commit/30e256f721a7e7ffed75de6f1e62d9d33ccde2f2).
+The base is [OpenWrt 396cb9911d](https://github.com/openwrt/openwrt/commit/396cb9911d3bb5602696c0963861c1ebc3672c72).
 The repository retains the existing omission of upstream GitHub automation
 and editor settings. Its top-level README describes this workflow and
 `.gitignore` excludes the local build directory.
@@ -79,7 +79,7 @@ that directory for repeated make commands. To regenerate, move the
 old generated directory aside first and preserve any local work.
 
 Run `./patches/prepare --check` to compare a temporary reconstruction
-with the 261231 release reference, even when a build already exists. The fingerprints
+with the 270101 release reference, even when a build already exists. The fingerprints
 cover relative paths, file contents, executable flags and symlink targets.
 The check does not download packages, compile or change an existing build.
 

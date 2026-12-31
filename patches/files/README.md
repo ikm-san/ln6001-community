@@ -1,152 +1,27 @@
-# LN6001 Community Firmware
+# LN6001 OpenWrt Community Firmware 270101
 
-**Version 261230** is an independent
-OpenWrt build for the Linksys Velop WRT Pro 7 (LN6001).
+## 日本語
 
-## Installation and updates
+Linksys Velop WRT Pro 7（LN6001 / MBE70WRT）向けの OpenWrt SNAPSHOT（`396cb9911d`、Linux 6.18.71）ベースのファームウェアです。
 
-Use **System → Backup / Flash Firmware** in LuCI.
+- **メッシュ**　LN6001-JP では 5 GHz の 160 MHz と 6 GHz の 320 MHz を同時に使えます。LuCI の「ステータス → メッシュ」で各リンクの帯域幅、信号強度、リンク速度を確認できます。帯域幅の変更後に再接続するまでの時間を短縮しました。切り替え時には一時的に通信が途切れます。
+- **Wi-Fi の分離**　AI 機器用と IoT 機器用のネットワークを個別に作成できます。どちらも IPv4 でインターネットに接続でき、メイン LAN へのアクセスは遮断されます。ゲスト Wi-Fi はサテライトにも同期できます。
+- **Suricata IPS 0.2.4**　検査対象の LAN ゾーンを選択できます。IoT 機器だけを検査するには、LAN インターフェースの個別選択を解除し、LAN ゾーンで `IoT (ln_iot)` だけを選びます。適用後、メイン LAN が検査対象に含まれていないことを確認してください。
+- **インターネット LED**　白は IPv4 と IPv6、緑は IPv4 のみ、青は IPv6 のみです。赤はどちらにも接続できないか、最新の状態を取得できないことを示します。
 
-| Starting point | Image | Keep settings |
-| --- | --- | --- |
-| First installation from stock Linksys firmware | `-factory.bin` | Off |
-| Community Firmware 261228 to a later release | The new release’s `-sysupgrade.bin` | On |
+純正ファームウェアからは `factory.bin` を使い、設定を引き継がずにインストールします。Community Firmware 261228、261230、261231 からは `sysupgrade.bin` を使い、設定を保持して更新します。メッシュではサテライトを先に更新し、再接続を確認してから親機を更新してください。
 
-To return to stock on LN6001-JP, use the [original Linksys 1.2.0.15 image](https://support.linksys.com/kb/article/6274-jp/)
-in LuCI on 261230. This clears Community settings.
+## English
 
-See [ln6001-lab](https://github.com/ikm-san/ln6001-lab) for downloads and
-instructions in Japanese and English.
+Built for the Linksys Velop WRT Pro 7 (LN6001 / MBE70WRT) on OpenWrt SNAPSHOT `396cb9911d` with Linux 6.18.71.
 
-Read the [installation guide](community/release/INSTALL.md) and
-[recovery guide](community/release/ROLLBACK.md) first.
-See the [release notes](community/release/RELEASE-NOTES.md) for features and limitations.
+- **Mesh** on LN6001-JP supports simultaneous 160 MHz on 5 GHz and 320 MHz on 6 GHz. **Status → Mesh** shows width, signal and negotiated link rates. Recovery is faster after width changes, though the change can still interrupt traffic. The 5 GHz link can fall back to 80 MHz if wide operation is unavailable. DFS checks still apply.
+- **Network → Wi-Fi Segments** lets you create separate AI and IoT networks. Each has IPv4 internet access and blocks access to the main LAN. Guest Wi-Fi can also sync to a satellite.
+- **Suricata IPS 0.2.4** lets you choose which LAN zones to inspect. For IoT-only inspection, clear individual LAN interface selections and choose only `IoT (ln_iot)` under LAN zones. Apply the settings and confirm the main LAN is absent from the active interfaces.
+- **Internet LED** shows white for dual stack, green for IPv4 only and blue for IPv6 only. Red means neither family responds or the status is stale.
 
-## Build version 261230
+From stock, install `factory.bin` with **Keep settings** off. From Community Firmware 261228, 261230 or 261231, use `sysupgrade.bin` with **Keep settings** on. Update the satellite first and confirm it reconnects before updating the controller.
 
-Use a clean Linux checkout with the OpenWrt prerequisites, Python 3.11+
-and curl. Run these commands from the project root.
+[Installation and recovery / インストールと復旧](https://github.com/ikm-san/ln6001-lab) · [Source](https://github.com/ikm-san/ln6001-community/tree/270101) · [Suricata packages and matching source](https://github.com/ikm-san/openwrt-suricata/releases/tag/v0.2.4)
 
-```sh
-./community/download-apks
-./community/configure
-make -j4 world
-python3 -B community/verify.py
-python3 -B community/verify-images.py
-```
-
-The helper checks two Community APKs and four Suricata APKs against the
-SHA-256 pins in this tree. No APKs are tracked in Git. For an offline
-package directory or the smaller development profile, see the
-[package instructions](community/README.md#profiles-and-services).
-
-## Upstream OpenWrt
-
-![OpenWrt logo](include/logo.png)
-
-OpenWrt Project is a Linux operating system targeting embedded devices. Instead
-of trying to create a single, static firmware, OpenWrt provides a fully
-writable filesystem with package management. This frees you from the
-application selection and configuration provided by the vendor and allows you
-to customize the device through the use of packages to suit any application.
-For developers, OpenWrt is the framework to build an application without having
-to build a complete firmware around it; for users this means the ability for
-full customization, to use the device in ways never envisioned.
-
-Sunshine!
-
-## Download
-
-Built firmware images are available for many architectures and come with a
-package selection to be used as WiFi home router. To quickly find a factory
-image usable to migrate from a vendor stock firmware to OpenWrt, try the
-*Firmware Selector*.
-
-* [OpenWrt Firmware Selector](https://firmware-selector.openwrt.org/)
-
-If your device is supported, please follow the **Info** link to see install
-instructions or consult the support resources listed below.
-
-##
-
-An advanced user may require additional or specific package. (Toolchain, SDK, ...) For everything else than simple firmware download, try the wiki download page:
-
-* [OpenWrt Wiki Download](https://openwrt.org/downloads)
-
-## Development
-
-To build your own firmware you need a GNU/Linux, BSD or macOS system (case
-sensitive filesystem required). Cygwin is unsupported because of the lack of a
-case sensitive file system.
-
-### Requirements
-
-You need the following tools to compile OpenWrt, the package names vary between
-distributions. A complete list with distribution specific packages is found in
-the [Build System Setup](https://openwrt.org/docs/guide-developer/build-system/install-buildsystem)
-documentation.
-
-```
-binutils bzip2 diff find flex gawk gcc-6+ getopt grep install libc-dev libz-dev
-make4.1+ perl python3.8+ rsync subversion unzip which
-```
-
-### Quickstart
-
-1. Run `./scripts/feeds update -a` to obtain all the latest package definitions
-   defined in feeds.conf / feeds.conf.default
-
-2. Run `./scripts/feeds install -a` to install symlinks for all obtained
-   packages into package/feeds/
-
-3. Run `make menuconfig` to select your preferred configuration for the
-   toolchain, target system & firmware packages.
-
-4. Run `make` to build your firmware. This will download all sources, build the
-   cross-compile toolchain and then cross-compile the GNU/Linux kernel & all chosen
-   applications for your target system.
-
-### Related Repositories
-
-The main repository uses multiple sub-repositories to manage packages of
-different categories. All packages are installed via the OpenWrt package
-manager called `opkg`. If you're looking to develop the web interface or port
-packages to OpenWrt, please find the fitting repository below.
-
-* [LuCI Web Interface](https://github.com/openwrt/luci): Modern and modular
-  interface to control the device via a web browser.
-
-* [OpenWrt Packages](https://github.com/openwrt/packages): Community repository
-  of ported packages.
-
-* [OpenWrt Routing](https://github.com/openwrt/routing): Packages specifically
-  focused on (mesh) routing.
-
-* [OpenWrt Video](https://github.com/openwrt/video): Packages specifically
-  focused on display servers and clients (Xorg and Wayland).
-
-## Support Information
-
-For a list of supported devices see the [OpenWrt Hardware Database](https://openwrt.org/supported_devices)
-
-### Documentation
-
-* [Quick Start Guide](https://openwrt.org/docs/guide-quick-start/start)
-* [User Guide](https://openwrt.org/docs/guide-user/start)
-* [Developer Documentation](https://openwrt.org/docs/guide-developer/start)
-* [Technical Reference](https://openwrt.org/docs/techref/start)
-
-### Support Community
-
-* [Forum](https://forum.openwrt.org): For usage, projects, discussions and hardware advise.
-* [Support Chat](https://webchat.oftc.net/#openwrt): Channel `#openwrt` on **oftc.net**.
-
-### Developer Community
-
-* [Bug Reports](https://bugs.openwrt.org): Report bugs in OpenWrt
-* [Dev Mailing List](https://lists.openwrt.org/mailman/listinfo/openwrt-devel): Send patches
-* [Dev Chat](https://webchat.oftc.net/#openwrt-devel): Channel `#openwrt-devel` on **oftc.net**.
-
-## License
-
-OpenWrt is licensed under GPL-2.0.
+[Build guide](community/README.md) · [Installation](community/release/INSTALL.md) · [Recovery](community/release/ROLLBACK.md)

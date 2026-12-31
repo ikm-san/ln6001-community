@@ -11,6 +11,9 @@ msgstr ""
 msgid "Wi-Fi Segments"
 msgstr "Wi-Fi セグメント"
 
+msgid "AI"
+msgstr "AI"
+
 msgid "IoT"
 msgstr "IoT"
 

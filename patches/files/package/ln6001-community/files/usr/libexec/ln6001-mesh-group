@@ -125,7 +125,7 @@ poll_add() {
     printf '%s' "$material" | cut -c1-48 | tr -d '\n' >"$recipient/secret"
     echo "$addr" >"$recipient/mld"
     rm -f joined
-    add_until=$((now+145))
+    add_until=$((now+205))
 }
 # Actions use the same lock in ln6001-mesh. A nonempty request marks
 # the point after which Cancel must return busy. Keep it until cleanup
@@ -200,6 +200,7 @@ member_path() {
     fi
     [ -e "$saved/$node/mld" ] || return 0
     set_path || return 1
+    if command -v visitor_publish >/dev/null; then visitor_publish "$node" "$member_sync" || visitor_close || :; fi
     member_links=$links
     member_peers=$peers
     [ -n "$member_peers" ] || member_peers="{\"address\":\"$mac\",\"signal\":null}"

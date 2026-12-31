@@ -17,7 +17,10 @@ fixed_ap() {
     [ "$(get "wireless.$front.mode")" = ap ] &&
     [ "$(get "wireless.$front.network")" = lnleaf ] &&
     [ "$(get "wireless.$device.channel")" = "$channel" ] &&
-    [ "$(get "wireless.$device.htmode")" = EHT80 ] &&
+    case "$ap:$(get "wireless.$device.htmode")" in
+        front1:EHT80|front1:EHT160|front2:EHT80|front2:EHT160|front2:EHT320) ;;
+        *) return 1;;
+    esac &&
     [ "$(get "wireless.$device.country")" = JP ] &&
     [ -d "/sys/class/net/br-leaf/brif/$ap" ]
 }
@@ -33,6 +36,19 @@ eligible() {
     [ "$(get wireless.lnback.encryption)" = sae ] &&
     [ "$(cli get freq_list)" = '5180 6135' ] &&
     member "$iface" && fixed_ap front1 36 && fixed_ap front2 37
+}
+# JP radar monitoring can reject a scan that includes the 5 GHz radio.
+# The paired 6 GHz PSC reports both affiliates. Still check both addresses
+# and freshness before roaming, and never leave a live link during CAC.
+paired_scan() {
+    local radio
+    radio=$(get wireless.default_radio1.device) || return 1
+    paired_width=$(get "wireless.$radio.htmode") || return 1
+    if [ "$paired_width" = EHT160 ]; then
+        cli scan freq=6135 "$@"
+    else
+        cli scan freq=5180,6135 "$@"
+    fi
 }
 associated() {
     local status
@@ -110,6 +126,7 @@ chmod 0640 "$state/owner"
 echo armed
 next=0
 scan_at=0
+quick=2
 parent=$PPID
 while sleep 2 && kill -0 "$parent" && kill -0 "$monitor" && eligible; do
     if ! current=$(links); then
@@ -118,19 +135,33 @@ while sleep 2 && kill -0 "$parent" && kill -0 "$monitor" && eligible; do
         now=$(cut -d. -f1 /proc/uptime)
         if [ "$now" -ge "$scan_at" ] &&
             cli status | grep -Eq '^wpa_state=(SCANNING|DISCONNECTED)$'; then
-            cli scan freq=5180,6135 only_new=1 >/dev/null || :
-            scan_at=$((now+8))
+            paired_width=
+            paired_scan only_new=1 >/dev/null || :
+            # The first scan can land before the controller resumes
+            # beaconing. Retry twice on the paired PSC, then back off.
+            if [ "$quick" -gt 0 ] && [ "$paired_width" = EHT160 ]; then
+                quick=$((quick-1))
+                scan_at=$((now+2))
+            else
+                scan_at=$((now+8))
+            fi
         fi
         continue
     fi
     scan_at=0
+    quick=2
     [ "$current" != "$peers" ] || continue
+    # Do not roam away from a working 6 GHz link while the local AP is in CAC.
+    if [ "$current" = "$(echo "$peers" | tail -n 1)" ] &&
+        hostapd_cli -i front1 status 2>/dev/null | grep -qx state=DFS; then
+        continue
+    fi
     [ "$(echo "$current" | wc -l)" -eq 1 ] && echo "$peers" | grep -Fxq "$current" || continue
     now=$(cut -d. -f1 /proc/uptime)
     [ "$now" -ge "$next" ] && associated || continue
     # Bound both the scan rate while a link is absent and any intervention.
     next=$((now+10))
-    cli scan freq=5180,6135 | grep -qx OK || continue
+    paired_scan | grep -qx OK || continue
     sleep 2
     fresh=$(cli bss RANGE=ALL MASK=0x206 | awk -F= '
         /^bssid=/{b=tolower($2); f=""}
