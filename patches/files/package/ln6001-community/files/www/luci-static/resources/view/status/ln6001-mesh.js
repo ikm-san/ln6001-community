@@ -30,6 +30,8 @@ function row(label, value, header = false) {
 
 const labels = {
     pair: t('Pair', 'ペアリングする'), cancel: t('Cancel pairing', 'ペアリングを中止'),
+    'width-auto': t('Use automatic widths', '帯域幅を自動調整'),
+    'width-fixed': t('Use configured widths', '設定した帯域幅に戻す'),
     leave: t('Leave mesh', 'メッシュから離脱'),
     add: t('Add satellite', '子機を追加'), 'cancel-add': t('Cancel pairing', 'ペアリングを中止')
 };
@@ -76,6 +78,28 @@ function peerRows(peer) {
         rows.push(row(t('Signal strength', '信号強度'), signal(peer)),
             row(t('TX rate', '送信レート'), rate(peer.tx)),
             row(t('RX rate', '受信レート'), rate(peer.rx)));
+    return rows;
+}
+
+function widthRows(data) {
+    if (!['auto', 'fixed'].includes(data.width_mode)) return [];
+    const auto = data.width_mode === 'auto';
+    const rows = [row(t('Backhaul width', 'バックホールの帯域幅'),
+        auto ? t('Automatic', '自動調整') : t('Wi-Fi settings', 'Wi-Fi の設定に従う'))];
+    const state = {
+        monitoring: t('Monitoring signal and airtime', '電波強度と混雑状況を測定中'),
+        waiting: t('Waiting for an idle, stable link', '接続が安定し、通信が少なくなるまで待機中'),
+        settling: t('Checking the new width', '変更後の接続を確認中'),
+        failed: t('Could not verify the change. Restoring the previous width.',
+            '変更後の接続を確認できないため、元の帯域幅に戻します。')
+    };
+    if (Object.hasOwn(state, data.width_state))
+        rows.push(row(t('Adjustment', '調整状況'), state[data.width_state]));
+    const load = data.width_busy;
+    if (auto && Array.isArray(load) && load.length === 2 &&
+        load.every(v => Number.isInteger(v) && v >= 0 && v <= 100))
+        rows.push(row(t('Estimated other airtime', '他の通信による推定使用率'),
+            '5 GHz ' + load[0] + '% / 6 GHz ' + load[1] + '%'));
     return rows;
 }
 
@@ -160,6 +184,7 @@ function details(data, command, admin) {
     if (data.role === 'controller' && data.satellites?.length) {
         parts.push(E('table', { 'class': 'table' }, [
             row(t('This router', 'この機器の役割'), roles.controller),
+            ...widthRows(data),
             ...memberRows(data)
         ]));
         if (command === 'cancel-add')
@@ -217,14 +242,35 @@ function details(data, command, admin) {
 
 function confirmChange(command, button, submit) {
     const pair = command === 'pair', add = command === 'add';
+    const widths = command === 'width-auto' || command === 'width-fixed';
     const close = () => { ui.hideModal(); button.focus(); };
     const cancel = E('button', {
         type: 'button', 'class': 'btn cbi-button', 'data-modal-cancel': '1', click: close
     }, t('Cancel', 'キャンセル'));
     const proceed = E('button', {
-        type: 'button', 'class': 'btn cbi-button ' + ((pair || add) ? 'cbi-button-apply' : 'cbi-button-negative'),
+        type: 'button', 'class': 'btn cbi-button ' + ((pair || add || widths) ? 'cbi-button-apply' : 'cbi-button-negative'),
         click: () => { close(); submit(); }
     }, labels[command]);
+    const actions = E('div', { 'class': 'right', keydown: ev => {
+        if (ev.key === 'Tab') {
+            ev.preventDefault();
+            (ev.target === cancel ? proceed : cancel).focus();
+        }
+    } }, [ cancel, ' ', proceed ]);
+    if (widths) {
+        ui.showModal(labels[command], [
+            E('p', {}, command === 'width-auto'
+                ? t('If the signal stays weak or a channel stays busy, the controller can narrow 5 GHz to 80 MHz and 6 GHz to 160 MHz. It restores the configured widths when conditions improve.',
+                    '電波が弱い状態や混雑が続くと、親機は 5 GHz 帯を 80 MHz 幅、6 GHz 帯を 160 MHz 幅まで狭めます。状況が改善すると設定した帯域幅に戻ります。')
+                : t('Automatic adjustment will stop. The configured widths will take effect when the link is idle.',
+                    '自動調整を停止します。通信が少なくなってから、設定した帯域幅に戻ります。')),
+            E('p', {}, t('The same radios serve Wi-Fi devices. A change can interrupt connections while the router checks for radar.',
+                '端末用の Wi-Fi と同じ無線を使います。帯域幅の変更やレーダーの確認中は、接続が一時的に途切れることがあります。')),
+            actions
+        ]);
+        cancel.focus();
+        return;
+    }
     ui.showModal(add ? t('Add a satellite?', '子機を追加しますか？') : pair ? t('Pair this router?', 'ペアリングしますか？') :
         t('Leave the mesh?', 'メッシュから離脱しますか？'), [
         E('p', {}, add ? invitation : pair
@@ -236,12 +282,7 @@ function confirmChange(command, button, submit) {
         ...(!pair && !add ? [ E('p', {}, t('Disconnect LAN1 and LAN3 on the satellite. Leaving on the controller removes all satellite registrations.',
             '子機の LAN1 と LAN3 を抜いてください。親機で離脱すると、すべての子機の登録が解除されます。')) ] : []),
         ...(pair ? [ E('p', {}, wiring) ] : []),
-        E('div', { 'class': 'right', keydown: ev => {
-            if (ev.key === 'Tab') {
-                ev.preventDefault();
-                (ev.target === cancel ? proceed : cancel).focus();
-            }
-        } }, [ cancel, ' ', proceed ])
+        actions
     ]);
     cancel.focus();
 }
@@ -264,6 +305,10 @@ return view.extend({
             if (admin && cmd === 'leave' && next.role === 'controller' &&
                 next.can_add === true && next.satellites?.length && next.satellites.length < 3)
                 actions.unshift('add');
+            if (admin && cmd === 'leave' && next.role === 'controller' && next.satellites?.length &&
+                ['auto', 'fixed'].includes(next.width_mode) && next.width_state !== 'settling' &&
+                (next.width_mode === 'auto' || (next.transport === 'wireless' && next.state === 'connected')))
+                actions.unshift(next.width_mode === 'auto' ? 'width-fixed' : 'width-auto');
             dom.content(body, [ details(next, cmd, admin) ]);
             if (actions.join() === current.join())
                 return;

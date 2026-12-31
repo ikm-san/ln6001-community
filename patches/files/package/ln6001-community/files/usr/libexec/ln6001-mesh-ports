@@ -2,13 +2,30 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Sourced by ln6001-mesh. LAN2 is always local. Only the existing authenticated
 # uplink switch may attach a transport to the satellite's unnumbered bridge.
+# A port removed from the main uplink must belong to exactly one
+# known, unnumbered segment bridge, never a second uplink or LAN2.
+leaf_member() {
+    local dev="$1" id
+    if [ -d "/sys/class/net/br-leaf/brif/$dev" ]; then
+        case " $(get network.lnleafbr.ports) " in *" $dev "*) return 0;; esac
+        return 1
+    fi
+    for id in lnsai lnsiot; do
+        [ -d "/sys/class/net/br-$id/brif/$dev" ] || continue
+        [ "$(get "network.$id.proto")" = none ] &&
+        [ "$(get "network.${id}br.ln6001_segment")" = 1 ] &&
+        [ "$(get "network.lnseg_$dev.isolate")" = 1 ] &&
+        [ "$(cat "/sys/class/net/br-$id/brif/$dev/isolated")" = 1 ] || return 1
+        case " $(get "network.${id}br.ports") " in *" $dev "*) return 0;; esac
+    done
+    return 1
+}
 leaf_ports_state() {
     local flag
     [ "$(cat "$saved/active" 2>/dev/null)" = satellite ] || { echo none; return; }
     flag=$(uci -q get network.lnleafbr.ln6001_ports || :)
     if [ -d /sys/class/net/br-lan/brif/lan2 ] && [ -d /sys/class/net/br-leaf/brif ]; then
-        if [ "$flag" = 1 ] && [ -d /sys/class/net/br-leaf/brif/lan1 ] &&
-           [ -d /sys/class/net/br-leaf/brif/lan3 ]; then
+        if [ "$flag" = 1 ] && leaf_member lan1 && leaf_member lan3; then
             echo managed
             return
         fi
@@ -38,7 +55,10 @@ leaf_ports_safe() {
             *) return 1;;
         esac
     done
-    case "$(get network.lnleafbr.ln6001_ports):$clients" in :0|1:2) return 0;; esac
+    case "$(get network.lnleafbr.ln6001_ports):$clients" in
+        :0) return 0;;
+        1:*) leaf_member lan1 && leaf_member lan3 && return 0;;
+    esac
     return 1
 }
 
@@ -132,7 +152,7 @@ leaf_ports_can_leave() {
     [ "$(cat "$saved/active" 2>/dev/null)" = satellite ] || return 0
     case "$(get network.lnleafbr.ln6001_ports):$(get network.lnleafbr.ports)" in
         :) [ ! -e /sys/class/net/br-leaf/brif/lan1 ] && [ ! -e /sys/class/net/br-leaf/brif/lan3 ];;
-        '1:lan1 lan3') [ "$(get 'network.@device[0].ports')" = lan2 ] && leaf_ports_idle;;
+        '1:lan1 lan3'|'1:lan3 lan1') [ "$(get 'network.@device[0].ports')" = lan2 ] && leaf_ports_idle;;
         *) return 1;;
     esac
 }
@@ -146,7 +166,7 @@ leaf_ports_restore() {
     [ "$(leaf_uci "$tmp" get network.lnleafbr.ln6001_ports)" = 1 ] || return 0
     [ "$(leaf_uci "$tmp" get 'network.@device[0].name')" = br-lan ] &&
     [ "$(leaf_uci "$tmp" get 'network.@device[0].ports')" = lan2 ] &&
-    [ "$(leaf_uci "$tmp" get network.lnleafbr.ports)" = 'lan1 lan3' ] &&
+    case "$(leaf_uci "$tmp" get network.lnleafbr.ports)" in 'lan1 lan3'|'lan3 lan1') ;; *) return 1;; esac &&
     leaf_uci "$tmp" delete 'network.@device[0].ports' || return 1
     for p in lan1 lan2 lan3; do
         leaf_uci "$tmp" add_list "network.@device[0].ports=$p" || return 1

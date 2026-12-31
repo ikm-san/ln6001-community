@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: GPL-2.0-only
+msgid ""
+msgstr ""
+"Project-Id-Version: luci-app-ln6001-tools\n"
+"Language: ja\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "IPoE SQM presets"
+msgstr "IPoE 向け SQM プリセット"
+
+msgid "Manage IPoE SQM presets"
+msgstr "IPoE 向けの SQM プリセットを管理します"
+
+msgid "Check both measured speeds and the preset."
+msgstr "下りと上りの実測値、プリセットを確認してください。"
+
+msgid "Set up SQM on the main router."
+msgstr "SQM は親機で設定してください。"
+
+msgid "Review the other queues in SQM QoS before enabling a preset."
+msgstr "プリセットを有効にする前に、SQM QoS でほかのキューを確認してください。"
+
+msgid "Turn off hardware flow offloading in Firewall before enabling a preset."
+msgstr "プリセットを使うには、ファイアウォールでハードウェアフローオフロードを無効にしてください。"
+
+msgid "Enable sqm under System > Startup, then reload this page."
+msgstr "「システム」の「スタートアップ」で sqm を有効にしてから、このページを再読み込みしてください。"
+
+msgid "Connect IPoE to the WAN port and reload. For a different uplink, use SQM QoS."
+msgstr "WAN ポートで IPoE に接続し、再読み込みしてください。別の回線を使う場合は SQM QoS で設定してください。"
+
+msgid "This queue has custom settings. Manage it in SQM QoS."
+msgstr "このキューは個別に設定されています。SQM QoS で変更してください。"
+
+msgid "Review the queue in SQM QoS."
+msgstr "SQM QoS でキューを確認してください。"
+
+msgid "Could not read the SQM settings. Reload this page to try again."
+msgstr "SQM の設定を読み込めませんでした。ページを再読み込みしてください。"
+
+msgid "CAKE limits both IPv4 and IPv6 at the WAN port. Shaping can reduce peak speed and increase CPU use."
+msgstr "WAN ポートで IPv4 と IPv6 をまとめて制御します。CAKE を使うと最高速度が下がり、CPU 負荷が上がることがあります。"
+
+msgid "Enable CAKE on WAN"
+msgstr "WAN で CAKE を有効にする"
+
+msgid "Preset"
+msgstr "プリセット"
+
+msgid "Enter measured speeds from a wired test with SQM off. The preset leaves room for fluctuations."
+msgstr "SQM をオフにして有線で測った速度を入力してください。回線速度の変動に備え、実測値より低い上限を設定します。"
+
+msgid "IPoE (90%)"
+msgstr "IPoE（90%）"
+
+msgid "MAP-E / DS-Lite (85%)"
+msgstr "MAP-E / DS-Lite（85%）"
+
+msgid "Download (Mbit/s)"
+msgstr "下りの実測値（Mbit/s）"
+
+msgid "Upload (Mbit/s)"
+msgstr "上りの実測値（Mbit/s）"
+
+msgid "Enter 0.1 to 10000 Mbit/s with up to three decimal places."
+msgstr "0.1～10000 Mbit/s の範囲で、小数点以下 3 桁まで入力してください。"
+
+msgid "Ethernet overhead"
+msgstr "イーサネットのオーバーヘッド"
+
+msgid "Allow one VLAN tag if unsure. The WAN port already counts the outer IPv6 header."
+msgstr "不明な場合は VLAN タグ 1 個分を見込みます。外側の IPv6 ヘッダーは WAN ポートで計上済みです。"
+
+msgid "One VLAN tag (42 bytes)"
+msgstr "VLAN タグ 1 個（42 バイト）"
+
+msgid "Untagged (38 bytes)"
+msgstr "タグなし（38 バイト）"
+
+msgid "CAKE limits"
+msgstr "CAKE の速度上限"
+
+msgid "Download %s kbit/s, upload %s kbit/s"
+msgstr "下り %s kbit/s、上り %s kbit/s"
+
+msgid "Enter both measured speeds."
+msgstr "下りと上りの実測値を入力してください。"
+
+msgid "Open SQM QoS"
+msgstr "SQM QoS を開く"
+
+msgid "The queue changed. Reload this page before saving."
+msgstr "キューの設定が変更されました。保存する前に再読み込みしてください。"
+
+msgid "Saving stopped. Review and revert pending changes before retrying."
+msgstr "保存を中断しました。保留中の変更を確認し、元に戻してからやり直してください。"
+
+msgid "Community Firmware"
+msgstr "コミュニティファームウェア"
+
+msgid "Check LN6001 Community releases and preview filtered diagnostics"
+msgstr "LN6001 のコミュニティ版の更新を確認し、個人情報を除いた診断レポートを表示します"
+
+msgid "Installed version unavailable."
+msgstr "現在のバージョンを確認できません。"
+
+msgid "Installed test build based on %s."
+msgstr "現在のテスト版は %s がベースです。"
+
+msgid "Installed version %s."
+msgstr "現在のバージョンは %s です。"
+
+msgid "Latest release %s. The installed version could not be compared."
+msgstr "最新の公開版は %s です。現在のバージョンと比較できませんでした。"
+
+msgid "Latest release %s. Test builds cannot be compared by date."
+msgstr "最新の公開版は %s です。テスト版とは日付で新旧を比較できません。"
+
+msgid "The installed version is newer than the latest release, %s."
+msgstr "現在のバージョンは最新の公開版 %s よりも新しいものです。"
+
+msgid "Your version matches the latest release, %s."
+msgstr "現在のバージョンは最新の公開版 %s と一致します。"
+
+msgid "A newer release is available (%s)."
+msgstr "新しいバージョン %s が公開されています。"
+
+msgid "Check for updates"
+msgstr "更新を確認"
+
+msgid "Checking GitHub…"
+msgstr "GitHub で確認しています…"
+
+msgid "GitHub is limiting requests. Try again later."
+msgstr "GitHub のアクセス制限に達しました。しばらく待ってからもう一度お試しください。"
+
+msgid "The release information did not match LN6001 Community Firmware. Try again later."
+msgstr "LN6001 用の公開情報を確認できませんでした。しばらく待ってからもう一度お試しください。"
+
+msgid "Could not check for updates. If you use mesh, try on the main router. Otherwise, check your internet connection and try again."
+msgstr "更新を確認できませんでした。メッシュをお使いの場合は親機でお試しください。それ以外の場合は、インターネット接続をご確認ください。"
+
+msgid "View release notes on GitHub"
+msgstr "GitHub でリリースノートを見る"
+
+msgid "Firmware updates"
+msgstr "ファームウェアの更新"
+
+msgid "The router contacts GitHub only when you check. It does not download or install firmware."
+msgstr "更新を確認するときだけ、ルーターが GitHub に接続します。ファームウェアのダウンロードやインストールは行いません。"
+
+msgid "Preview report"
+msgstr "レポートをプレビュー"
+
+msgid "Reading router status…"
+msgstr "ルーターの状態を確認しています…"
+
+msgid "Could not read router status. Try previewing the report again."
+msgstr "ルーターの状態を取得できませんでした。もう一度プレビューしてください。"
+
+msgid "Report preview"
+msgstr "レポートのプレビュー"
+
+msgid "Download report"
+msgstr "レポートをダウンロード"
+
+msgid "Download failed. Copy the text below instead."
+msgstr "ダウンロードできませんでした。以下の内容をコピーしてください。"
+
+msgid "Review this text before attaching it to a GitHub issue."
+msgstr "GitHub の Issue に添付する前に、以下の内容をご確認ください。"
+
+msgid "Refresh preview"
+msgstr "プレビューを更新"
+
+msgid "Diagnostic report"
+msgstr "診断レポート"
+
+msgid "Preview the firmware version, system health, mesh and network status. The report excludes logs, addresses, network names and passwords. Nothing is uploaded."
+msgstr "ファームウェアのバージョン、システム、メッシュ、ネットワークの状態を確認できます。ログ、アドレス、ネットワーク名、パスワードは含みません。レポートは送信されません。"

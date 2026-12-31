@@ -53,11 +53,28 @@ function availableRadios(state) {
 	});
 }
 
-// The bridge has no Ethernet ports. The segment gets no delegated IPv6 prefix.
-function records(p, enabled, device, ssid, key, portal) {
+function privateZone(id) {
+	return id == 'ln_iot' || id == 'ln_ai';
+}
+
+// Allocate optional /64s from the end of each live delegation. Leave
+// the first subnet to the main LAN, including on a single-/64 service.
+function records(p, enabled, device, ssid, key, portal, legacy = false, ports = []) {
+	const dual = privateZone(p.id) && !legacy;
 	const id = p.id, bridge = 'br-' + id;
 	const on = enabled ? '1' : '0', off = enabled ? '0' : '1';
-	const wan = { src: id, dest: 'wan', family: 'ipv4' };
+	const wan = { src: id, dest: 'wan', family: dual ? 'any' : 'ipv4' };
+	const v6 = dual ? [
+		[ 'firewall', id + '_dhcp6', 'rule', {
+			name: id + '-DHCPv6', src: id, family: 'ipv6', proto: 'udp', src_port: '546', dest_port: '547', target: 'ACCEPT'
+		} ],
+		[ 'firewall', id + '_nd', 'rule', {
+			name: id + '-ND', src: id, family: 'ipv6', proto: 'icmp',
+			icmp_type: [ 'router-solicitation', 'neighbour-solicitation', 'neighbour-advertisement',
+				'packet-too-big', 'destination-unreachable', 'time-exceeded', 'bad-header', 'unknown-header-type' ],
+			limit: '1000/sec', target: 'ACCEPT'
+		} ]
+	] : [];
 	const guest = [];
 	if (id == 'ln_guest') {
 		// The direct WAN path stays closed if the portal service is unavailable.
@@ -74,26 +91,31 @@ function records(p, enabled, device, ssid, key, portal) {
 	return [
 		[ 'firewall', id, 'zone', { name: id, network: [ id ], input: 'REJECT', output: 'ACCEPT', forward: 'REJECT' } ],
 		[ 'firewall', id + '_dns', 'rule', {
-			name: id + '-DNS', src: id, family: 'ipv4', proto: [ 'tcp', 'udp' ], dest_port: '53', target: 'ACCEPT'
+			name: id + '-DNS', src: id, family: dual ? 'any' : 'ipv4', proto: [ 'tcp', 'udp' ], dest_port: '53',
+			...(dual ? { dest_ip: [ id, 'fe80::/10' ] } : {}), target: 'ACCEPT'
 		} ],
 		[ 'firewall', id + '_dhcp', 'rule', {
 			name: id + '-DHCP', src: id, family: 'ipv4', proto: 'udp', src_port: '68', dest_port: '67', target: 'ACCEPT'
 		} ],
 		[ 'firewall', id + '_wan', 'forwarding', wan ],
-		...guest,
-		[ 'network', id + '_br', 'device', { name: bridge, type: 'bridge' } ],
+		...guest, ...v6,
+		[ 'network', id + '_br', 'device', { name: bridge, type: 'bridge',
+			...(dual ? { bridge_empty: '1' } : {}), ...(ports.length ? { ports } : {}) } ],
 		[ 'network', id, 'interface', {
 			proto: 'static', device: bridge, ipaddr: '192.168.' + p.subnet + '.1', netmask: '255.255.255.0',
-			delegate: '0', auto: on
+			delegate: '0', auto: on,
+			...(dual ? { ip6assign: enabled ? '64' : '0', ip6hint_end: id == 'ln_ai' ? '1' : '2' } : {})
 		} ],
 		[ 'dhcp', id, 'dhcp', {
 			interface: id, start: '100', limit: '120', leasetime: '12h', ignore: off, dhcpv4: 'server',
-			ra: 'disabled', dhcpv6: 'disabled', ndp: 'disabled'
+			ra: dual && enabled ? 'server' : 'disabled', dhcpv6: dual && enabled ? 'server' : 'disabled', ndp: 'disabled',
+			// Refresh discovery after a mesh roam without restarting the AP.
+			...(dual ? { ra_mininterval: '10', ra_maxinterval: '30' } : {})
 		} ],
 		[ 'wireless', id, 'wifi-iface', {
 			device, mode: 'ap', network: id, ssid, key, encryption: p.encryption,
 			ieee80211w: p.encryption == 'sae' ? '2' : p.encryption == 'sae-mixed' ? '1' : '0',
-			isolate: '1', disabled: off
+			isolate: '1', disabled: off, ...(dual ? { bridge_isolate: '1' } : {})
 		} ]
 	];
 }
@@ -111,7 +133,9 @@ function matches(config, rows) {
 function reserved(config, p) {
 	const id = p.id, br = 'br-' + id, w = config.wireless[id];
 	const rows = records(p, w?.disabled == '0', w?.device, w?.ssid, w?.key,
-		config.firewall.ln_guest_portal?.enabled == '1');
+		config.firewall.ln_guest_portal?.enabled == '1',
+		!!w && config.network[id]?.ip6assign == null, L.toArray(config.network[id + '_br']?.ports));
+	if (config.network[id + '_br']?.ports && (!privateZone(id) || !portLayout(config))) return true;
 	// Earlier profiles relied on an implicit IPv4 server. Only accept
 	// that exact shape, then stage the explicit option on the next save.
 	if (config.dhcp[id] && config.dhcp[id].dhcpv4 == null)
@@ -164,13 +188,88 @@ function validKey(value) {
 	return /^[\x20-\x7e]{8,63}$/.test(value) && value.trim() == value;
 }
 
+const assignable = [ 'lan1', 'lan3' ];
+
+// Device names alone are not proof of ownership. Reject VLANs, unknown
+// members, ambiguous assignments and independent users of the same port.
+function portLayout(config) {
+	const net = config.network, leaf = !!net.lnleaf;
+	const entries = Object.values(net);
+	const main = entries.filter(s => s.name == 'br-lan');
+	if (main.length != 1 || net.lan?.device != 'br-lan' || main[0].type != 'bridge' ||
+	    !L.toArray(main[0].ports).includes('lan2')) return null;
+	const bridges = { lan: leaf ? net.lnleafbr : main[0],
+		ln_ai: net[leaf ? 'lnsaibr' : 'ln_ai_br'], ln_iot: net[leaf ? 'lnsiotbr' : 'ln_iot_br'] };
+	if (leaf && (net.lnleaf.device != 'br-leaf' || net.lnleaf.proto != 'none' ||
+	    bridges.lan?.name != 'br-leaf' || bridges.lan.ln6001_ports != '1' ||
+	    L.toArray(main[0].ports).join() != 'lan2')) return null;
+	for (const [ zone, br ] of Object.entries(bridges)) {
+		if (!br) continue;
+		const expected = leaf ? 'br-lns' + zone.slice(3) : 'br-' + zone;
+		if (zone != 'lan' && (br.name != expected ||
+		    (leaf && (net[expected.slice(3)]?.proto != 'none' || net[expected.slice(3)]?.device != expected ||
+		     br.ipv6 != '0' || br.ln6001_segment != '1')))) return null;
+		if (br.type != 'bridge' || br.vlan_filtering == '1' ||
+		    L.toArray(br.ports).some(p => !assignable.includes(p) &&
+		    !(zone == 'lan' && !leaf && (p == 'lan2' || (p == 'lan4' && !net.lnwire))))) return null;
+	}
+	const selected = {};
+	for (const dev of assignable) {
+		const members = entries.flatMap(s => L.toArray(s.ports).filter(p => p == dev).map(() => s));
+		const zone = Object.keys(bridges).find(k => bridges[k] === members[0]);
+		const owned = net['lnseg_' + dev];
+		if (members.length != 1 || !zone || (owned &&
+		    (owned['.type'] != 'device' || owned.name != dev || owned.isolate != (zone == 'lan' ? '0' : '1'))) ||
+		    (!owned && zone != 'lan') || entries.some(s => s['.type'] == 'bridge-vlan' ||
+		    [s.name, s.device, ...L.toArray(s.ifname), ...L.toArray(s.ports)].some(v =>
+		        typeof v == 'string' && (v.startsWith(dev + '.') || v.startsWith(dev + ':'))) ||
+		    (s.name == dev && s !== owned) || s.device == dev || L.toArray(s.ifname).includes(dev))) return null;
+		selected[dev] = zone;
+	}
+	return { leaf, selected, bridges };
+}
+
+function portPlan(state, values, rows) {
+	const layout = portLayout(state.config);
+	if (!layout) {
+		if (values.ports) throw new Error(_('Check the bridge and VLAN settings before assigning ports.'));
+		return;
+	}
+	const { leaf, selected, bridges } = layout;
+	const desired = values.ports || selected;
+	for (const dev of assignable) {
+		const zone = desired[dev];
+		if (desired[dev] == null) throw new Error(_('Check the bridge and VLAN settings before assigning ports.'));
+		if (zone != 'lan' && (!privateZone(zone) || (leaf
+		    ? !bridges[zone] || state.config.wireless['lns' + zone.slice(3)]?.disabled != '0'
+		        && selected[dev] != zone
+		    : (values[zone] ? values[zone].enabled != '1' : state.config.network[zone]?.auto != '1') ||
+		        reserved(state.config, profiles.find(p => p.id == zone)))))
+			throw new Error(_('Enable the selected network first or reassign its ports.'));
+		if (zone == selected[dev]) continue;
+		rows.push([ 'network', 'lnseg_' + dev, 'device', { name: dev, isolate: zone == 'lan' ? '0' : '1' }, 'port' ]);
+	}
+	for (const [ zone, br ] of Object.entries(bridges)) {
+		const name = br?.['.name'] || zone + '_br';
+		const before = L.toArray(br?.ports);
+		const after = before.filter(p => !assignable.includes(p) || desired[p] == zone);
+		for (const p of assignable)
+			if (desired[p] == zone && !after.includes(p)) after.push(p);
+		if (before.join() == after.join()) continue;
+		// Keep any existing member list in the profile until stage()
+		// has verified it and detached the ports that will move.
+		rows.push([ 'network', name, 'device', { ports: after }, 'port' ]);
+	}
+}
+
 function plan(state, values) {
 	const { wireless, firewall } = state.config;
 	const radios = availableRadios(state);
 	const zones = Object.values(firewall).filter(s => s['.type'] == 'zone' && s.name == 'wan');
 	const names = new Set(Object.values(wireless).filter(s => !Object.hasOwn(values, s['.name'])).map(s => s.ssid));
 	const rows = [];
-
+	if (state.config.network.lnleaf && Object.keys(values).some(id => id != 'ports'))
+		throw new Error(_('Manage Wi-Fi networks on the mesh controller.'));
 	for (const p of profiles) {
 		const v = values[p.id], w = wireless[p.id];
 		if (!v) continue;
@@ -179,7 +278,8 @@ function plan(state, values) {
 		const device = enabled ? v.device : w.device;
 		const ssid = enabled ? v.ssid : w.ssid;
 		const key = (enabled && v.key) || w?.key;
-		const next = records(p, enabled, device, ssid, key, v.portal == '1');
+		const currentPorts = L.toArray(state.config.network[p.id + '_br']?.ports);
+		const next = records(p, enabled, device, ssid, key, v.portal == '1', false, currentPorts);
 		if (reserved(state.config, p))
 			throw new Error(_('This network is managed elsewhere. Review it under Network.'));
 		if (enabled) {
@@ -200,6 +300,7 @@ function plan(state, values) {
 		}
 		rows.push(...next);
 	}
+	portPlan(state, values, rows);
 	return rows;
 }
 
@@ -211,7 +312,8 @@ async function stage(config, rows) {
 		if (id == 'ln_guest_wan') return opts.enabled == '1' ? 1 : -1;
 		return 0;
 	};
-	const order = rows.filter(r => !isAP(r));
+	const ports = rows.filter(r => r[4] == 'port');
+	const order = rows.filter(r => !isAP(r) && r[4] != 'port');
 	async function write(batch) {
 		const written = await Promise.allSettled(batch.map(async ([ pkg, id, type, opts ]) => {
 			const old = config[pkg][id];
@@ -230,6 +332,27 @@ async function stage(config, rows) {
 		await write(order.filter(r => rank(r) == phase));
 	const checked = await snapshot();
 	if (!matches(checked.config, order)) throw new Error();
+	if (ports.length) {
+		// Detach before attaching. An interrupted save must not duplicate
+		// a port between two networks. LuCI applies the completed delta.
+		async function setPorts(name, list) {
+			if (list.length) await uci.callSet('network', name, { ports: list });
+			else await uci.callDelete('network', name, [ 'ports' ]);
+		}
+		const moves = ports.filter(r => r[3].ports);
+		for (const [ , name, , opts ] of moves) {
+			const old = L.toArray(checked.config.network[name].ports);
+			const keep = old.filter(p => opts.ports.includes(p));
+			if (keep.length < old.length) await setPorts(name, keep);
+		}
+		await write(ports.filter(r => !r[3].ports));
+		for (const [ , name, , opts ] of moves)
+			if (opts.ports.length) await setPorts(name, opts.ports);
+		const result = await snapshot();
+		if (!portLayout(result.config) || moves.some(([ , name, , opts ]) =>
+		    L.toArray(result.config.network[name].ports).join() != opts.ports.join())) throw new Error();
+		Object.assign(checked, result);
+	}
 	const aps = rows.filter(isAP);
 	if (!aps.length) return checked;
 	for (const [ , id, , opts ] of aps)
@@ -237,7 +360,13 @@ async function stage(config, rows) {
 		    !availableRadios(checked).includes(opts.device)) throw new Error();
 	await write(aps);
 	const result = await snapshot();
-	if (!matches(result.config, rows)) throw new Error();
+	if (!matches(result.config, aps) || !matches(result.config, order.map(r => {
+		const moved = ports.find(item => r[0] == 'network' && item[1] == r[1] && item[3].ports);
+		if (!moved) return r;
+		const opts = { ...r[3], ports: moved[3].ports };
+		if (!opts.ports.length) delete opts.ports;
+		return [ r[0], r[1], r[2], opts ];
+	}))) throw new Error();
 	return result;
 }
 
@@ -254,6 +383,8 @@ return view.extend({
 		this.notice?.remove();
 		const state = this.state, radios = availableRadios(state);
 		const data = {}, sections = {};
+		const layout = portLayout(state.config), leaf = !!state.config.network.lnleaf;
+		data.ports = { ...layout?.selected };
 		for (const p of profiles) {
 			const w = state.config.wireless[p.id];
 			data[p.id] = {
@@ -263,10 +394,11 @@ return view.extend({
 				device: w?.device || radios.find(id => state.config.wireless[id].band == p.band) || radios[0]
 			};
 		}
-		const m = new form.JSONMap(data, _('Wi-Fi Segments'),
-			_('Each network has its own IPv4 subnet and DHCP. Clients can reach the WAN only and are isolated from one another. Applying changes may interrupt Wi-Fi.'));
+		const m = new form.JSONMap(data, _('Network segments'), leaf
+			? _('Manage Wi-Fi networks on the mesh controller.')
+			: _('AI and IoT devices can use the internet but cannot start connections to the main LAN. To allow a main LAN client to contact one IoT device, use Trusted Devices. IPv6 requires a separate delegated /64 for each network. Applying changes may interrupt Wi-Fi.'));
 		m.readonly = !L.hasViewPermission();
-		for (const p of profiles) {
+		for (const p of leaf ? [] : profiles) {
 			const id = p.id, w = state.config.wireless[id];
 			const s = m.section(form.NamedSection, id, id, p.title,
 				_('%s · 192.168.%d.0/24').format(p.security, p.subnet));
@@ -308,6 +440,24 @@ return view.extend({
 			}
 		}
 
+		const ports = m.section(form.NamedSection, 'ports', 'ports', _('Ethernet ports'),
+			_('Port assignments apply to this router only. Keep LAN2 for management. Moving a port disconnects its devices until they renew their addresses.'));
+		if (layout) {
+			sections.ports = ports;
+			for (const dev of assignable) {
+				const field = ports.option(form.ListValue, dev, dev.toUpperCase());
+				field.rmempty = false;
+				field.value('lan', _('Main LAN'));
+				for (const p of profiles.filter(p => privateZone(p.id)))
+					if (!leaf || layout.selected[dev] == p.id ||
+					    state.config.wireless['lns' + p.id.slice(3)]?.disabled == '0')
+						field.value(p.id, p.title);
+			}
+		}
+		else {
+			ports.option(form.DummyValue, 'conflict', _('Unavailable')).cfgvalue = () =>
+				_('Check the bridge and VLAN settings before assigning ports.');
+		}
 		this.map = m;
 		this.sections = sections;
 		const panel = await m.render();
@@ -320,7 +470,7 @@ return view.extend({
 			}
 		}
 		dom.content(this.mount, [
-			radios.length ? null : E('div', { class: 'alert-message warning' }, [
+			leaf || radios.length ? null : E('div', { class: 'alert-message warning' }, [
 				_('Start a standalone 2.4 or 5 GHz access point under Wireless before enabling a segment.')
 			]),
 			panel

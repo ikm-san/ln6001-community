@@ -1,0 +1,184 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Exercise the installed policy with synthetic authenticated peers and
+# measured survey field names. No host wireless or UCI state is used.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+src="$root/package/ln6001-community/files/usr/libexec/ln6001-mesh-width"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+sed 's@/sys/class/net@net@g' "$src" >policy
+. ./policy
+saved=pair
+peer=02:00:00:00:01:01
+other=02:00:00:00:01:02
+mkdir -p pair net/mlap10.sta1 net/br-mesh/brif/mlap10.sta1
+echo controller >pair/active
+echo "$peer" >pair/mld
+: >calls
+role=controller
+state=connected
+transport=wireless
+links='"5 GHz","6 GHz"'
+sync=applied
+rssi=-51
+age=60000
+busy5=11000
+busy6=18000
+msg=100
+ap=ENABLED
+mode5=EHT160
+mode6=EHT320
+band5=160
+band6=320
+clean_uci() { [ ! -e dirty ]; }
+running() { [ ! -e stopped ]; }
+regional() { mesh_mode=EHT320; [ ! -e outside ]; }
+mesh_160() { [ ! -e radar ]; }
+fronts_up() { [ "$ap" = ENABLED ]; }
+hostapd_cli() { echo "state=$ap"; }
+get() {
+    case "$1" in
+        wireless.radio1.htmode) echo "$mode5";;
+        wireless.radio2.htmode) echo "$mode6";;
+        *) exit 1;;
+    esac
+}
+ubus() { echo "$*" >>calls; [ ! -e fail ]; }
+logger() { :; }
+survey() {
+    echo "frequency: $1 MHz [in use]"
+    echo "channel active time: $age ms"
+    echo "channel busy time: $2 ms"
+    echo "channel receive time: 3000 ms"
+    [ ! -e missing ] && echo "channel transmit time: 5000 ms"
+    return 0
+}
+iw() {
+    case "$*" in
+        'dev') echo 'Interface front1'; echo 'type AP';;
+        'dev front1 survey dump') survey 5180 "$busy5"; survey 6135 "$busy6";;
+        'dev front1 station dump') if [ -e clients ]; then echo 'Station client'; fi;;
+        'dev mlap10.sta1 station dump'|'dev mlap10.sta2 station dump')
+            if [ "$2" = mlap10.sta1 ]; then echo "Station $peer"; echo "signal avg: $rssi dBm"
+            else echo "Station $other"; echo 'signal avg: -86 dBm'; fi
+            echo 'signal: 0 dBm'
+            echo 'authorized: yes'
+            echo 'rx bytes: 100'
+            echo "tx bytes: $msg";;
+        'dev front1 info') echo "channel 36 (5180 MHz), width: $band5 MHz";;
+        'dev front2 info') echo "channel 37 (6135 MHz), width: $band6 MHz";;
+        *) return 1;;
+    esac
+}
+reject() { if "$@" >/dev/null; then echo "unexpected success at $*" >&2; exit 1; fi; }
+[ "$(width_sample)" = '-51 200 60000 11000 3000 5000 60000 18000 3000 5000' ]
+rssi=0; reject width_sample
+rssi=-51
+touch missing; reject width_sample; rm missing
+mkdir pair/node2
+echo "$other" >pair/node2/mld
+reject width_sample
+mkdir net/mlap10.sta2 net/br-mesh/brif/mlap10.sta2
+[ "$(width_sample | cut -d' ' -f1-2)" = '-86 400' ]
+other=$peer; reject width_sample
+rm -rf pair/node2 net/mlap10.sta2 net/br-mesh/brif/mlap10.sta2
+x=$(width_sample)
+y='-62 405 90000 36000 5000 7000 90000 48000 9000 8000'
+[ "$(width_delta "$x" "$y" 30)" = '-62 70 70 1' ]
+reject width_delta "$y" "$x" 30
+reject width_delta "$x" "$x" 30
+reject width_delta "$x" "$y" 29
+reject width_delta "$x" "$y" 61
+[ "$(width_vote 5 -72 0 0)" = 1 ]
+[ "$(width_vote 5 -71 69 5)" = 0 ]
+[ "$(width_vote 6 -67 65 5)" = 6 ]
+[ "$(width_vote 5 -55 70 1)" = 2 ]
+echo satellite >pair/active; reject width_setting width-auto
+echo controller >pair/active
+reject width_setting typo
+for block in request updating stopping add outside stopped dirty; do
+    touch "$block"; reject width_setting width-auto; rm "$block"
+done
+[ ! -e pair/width-auto ]
+clock=0
+step() {
+    clock=$((clock+30))
+    age=$((age+30000))
+    msg=$((msg+$3))
+    busy5=$((busy5+300*$1))
+    busy6=$((busy6+300*$2))
+    width_poll "$clock"
+}
+repeat() {
+    i=0
+    while [ "$i" -lt "$1" ]; do i=$((i+1)); step "$2" "$3" "$4"; done
+}
+repeat 10 90 80 100
+[ ! -s calls ] && [ "$width_state" = fixed ] || exit 1
+width_setting width-auto
+repeat 6 80 25 100
+[ ! -s calls ]
+step 60 10 100
+repeat 5 70 22 100
+[ ! -s calls ]
+step 70 22 100
+[ -e limit5 ] && [ ! -e limit6 ] && [ "$width_target" = 80 ] || exit 1
+grep -qx 'call network.wireless reconf {"device":"radio1"}' calls
+band5=80
+step 10 12 100
+[ -z "$width_pending" ]
+repeat 28 12 24 100
+[ "$(wc -l <calls)" = 1 ]
+touch clients
+repeat 4 15 27 100
+rm clients
+touch radar
+step 10 15 100
+[ "$(wc -l <calls)" = 1 ]
+rm radar
+step 10 15 100
+[ ! -e limit5 ] && [ "$width_target" = 160 ] || exit 1
+band5=160
+step 10 15 100
+repeat 31 30 80 1000000
+[ "$(wc -l <calls)" = 2 ]
+step 22 80 100
+[ -e limit6 ] && [ "$width_target" = 160 ] || exit 1
+grep -qx 'call network.wireless reconf {"device":"radio2"}' calls
+band6=160
+step 12 30 100
+width_setting width-fixed
+step 12 30 100
+[ ! -e limit6 ] && [ "$width_target" = 320 ] || exit 1
+band6=320
+step 16 31 100
+[ ! -e pair/width-auto ] && [ "$width_state" = fixed ] || exit 1
+width_setting width-auto
+rssi=-82
+for block in dirty force80 updating request add; do
+    touch "$block"; repeat 8 90 90 100; rm "$block"
+done
+transport=ethernet; repeat 7 85 84 10; transport=wireless
+width_group=0; repeat 7 84 85 10; width_group=1
+sync=pending; repeat 7 86 89 10; sync=applied
+state=degraded; repeat 7 83 83 10; state=connected
+role=satellite; repeat 7 83 83 10; role=controller
+mode5=EHT80; mode6=EHT160
+repeat 10 89 75 100
+[ "$(wc -l <calls)" = 4 ]
+mode6=EHT320
+repeat 5 22 18 100
+[ ! -e limit6 ]
+step 22 18 100
+[ -e limit6 ] && [ ! -e limit5 ] || exit 1
+ap=DFS
+repeat 10 20 30 100
+[ -e limit6 ] && [ "$(wc -l <calls)" = 5 ] || exit 1
+ap=ENABLED
+step 22 18 100
+[ ! -e limit6 ] && [ "$width_state" = failed ] && [ "$(wc -l <calls)" = 6 ] || exit 1
+repeat 25 16 20 100
+[ "$(wc -l <calls)" = 6 ]
+echo 'PASS width sampling, peer validation, adjacent thresholds, dwell, traffic, CAC, rollback and saved ceilings'

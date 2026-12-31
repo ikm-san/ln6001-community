@@ -1,7 +1,7 @@
 # Return to Linksys firmware on LN6001-JP
 
-Community 261230, 261231 and 270101 accept the original Linksys 1.2.0.15 image in LuCI.
-From 261228, first [update directly to 270101](INSTALL.md#updating-community-firmware)
+Community 261230, 261231, 270101 and 270102 accept the original Linksys 1.2.0.15 image in LuCI.
+From 261228, first [update directly to 270102](INSTALL.md#updating-community-firmware)
 using the sysupgrade image. Returning to stock clears Community settings.
 
 1. Save your Community settings separately and have the factory administrator password ready.

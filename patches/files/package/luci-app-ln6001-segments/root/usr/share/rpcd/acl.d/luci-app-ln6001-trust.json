@@ -1,0 +1,14 @@
+{
+	"luci-app-ln6001-trust": {
+		"description": "Manage trusted devices and smart home discovery",
+		"read": {
+			"uci": [ "ln6001_trust", "network", "firewall" ],
+			"ubus": {
+				"luci-rpc": [ "getHostHints" ]
+			}
+		},
+		"write": {
+			"uci": [ "ln6001_trust" ]
+		}
+	}
+}

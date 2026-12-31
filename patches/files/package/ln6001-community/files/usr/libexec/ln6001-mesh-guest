@@ -9,8 +9,9 @@ visitor_valid() {
         NR==2 && (length<8 || length>63 || /[^ -~]/) { bad=1 }
         END { exit (bad || NR!=2) }' "$1" && [ "$(wc -l <"$1")" -eq 2 ]
 }
-visitor_close() {
-    local dev="lnvisit$slot" index
+guest_close() { overlay_close "lnvisit$slot"; }
+overlay_close() {
+    local dev="$1" index
     [ -s "owns-$dev" ] || return 0
     index=$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null || :)
     if [ -n "$index" ] && [ "$index" = "$(cut -d' ' -f1 "owns-$dev")" ]; then
@@ -19,7 +20,7 @@ visitor_close() {
     rm -f "owns-$dev"
 }
 visitor_path() {
-    local br="$1" dev="lnvisit$slot" ns="$radio_ns" port=49764 link=lnframe
+    local br="$1" dev="${2:-lnvisit$slot}" base="${3:-1731}" ns="$radio_ns" port=49764 link=lnframe
     local src=169.254.240.13 dst=169.254.240.14 index id
     if [ "$wired" = 1 ]; then
         ns=lnmesh; port=49763; link=lnwg; src=$inner; dst=$remote
@@ -29,9 +30,20 @@ visitor_path() {
     id=$(stat -Lc %i "/var/run/netns/$ns") || return 1
     index=$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null || :)
     if [ -n "$index" ] && [ -e "/sys/class/net/$br/brif/$dev" ] &&
-        [ "$(cat "owns-$dev" 2>/dev/null)" = "$index $id" ]; then return 0; fi
-    visitor_close && [ ! -e "/sys/class/net/$dev" ] || return 1
-    ip -n "$ns" link add "$dev" type vxlan id "$((1731+slot))" dev "$link" \
+        [ "$(cat "owns-$dev" 2>/dev/null)" = "$index $id" ]; then
+        [ "$role" != controller ] || [ "$(cat "/sys/class/net/$br/brif/$dev/isolated")" = 1 ] ||
+            bridge link set dev "$dev" isolated on || return 1
+        return 0
+    fi
+    # Linux otherwise chooses the lowest member MAC. Keep the controller's
+    # gateway address when a tunnel disappears or returns during a reload.
+    if [ "$role" = controller ] && [ "$(cat "/sys/class/net/$br/addr_assign_type")" != 3 ]; then
+        local gateway_mac
+        gateway_mac=$(cat "/sys/class/net/$br/address") &&
+            ip link set dev "$br" address "$gateway_mac" || return 1
+    fi
+    overlay_close "$dev" && [ ! -e "/sys/class/net/$dev" ] || return 1
+    ip -n "$ns" link add "$dev" type vxlan id "$((base+slot))" dev "$link" \
         local "$src" remote "$dst" dstport "$port" nolearning || return 1
     if ! ip -n "$ns" link set "$dev" netns 1; then
         ip -n "$ns" link del "$dev" || :
@@ -65,7 +77,7 @@ visitor_publish() {
     local node="$1" tmp="$1/visitor.next"
     if ! visitor_source >"$tmp" || ! visitor_valid "$tmp"; then echo off >"$tmp"; fi
     if ! cmp -s "$tmp" "$node/visitor"; then
-        visitor_close || return 1
+        guest_close || return 1
         rm -f "$node/visitor.ok"
         mv "$tmp" "$node/visitor" || return 1
     else
@@ -74,7 +86,7 @@ visitor_publish() {
     if [ "$2" = applied ] && visitor_valid "$node/visitor" && cmp -s "$node/visitor" "$node/visitor.ok"; then
         visitor_path br-ln_guest
     else
-        visitor_close
+        guest_close
     fi
 }
 # Only create a bridge when a saved satellite first needs one. Keep its
@@ -116,7 +128,7 @@ visitor_apply() {
         [ "$(get "$w.network")" = lnvisit ] && [ "$(get "$w.ifname")" = visit5 ] || return 1
     fi
     if [ "$(cat visitor)" = off ]; then
-        visitor_close || return 1
+        guest_close || return 1
         get "$w" >/dev/null || return 0
         q delete "$w" && q commit wireless && wifi reload
         return
@@ -124,7 +136,7 @@ visitor_apply() {
     visitor_valid visitor && visitor_network || return 1
     { IFS= read -r ssid; IFS= read -r key; } <visitor || return 1
     if [ "$(get "$w.ssid")" != "$ssid" ] || [ "$(get "$w.key")" != "$key" ]; then
-        visitor_close && clean_uci || return 1
+        guest_close && clean_uci || return 1
         q batch >/dev/null <<EOF || return 1
 set wireless.lnvisit=wifi-iface
 set wireless.lnvisit.mode=ap
@@ -150,11 +162,263 @@ EOF
 visitor_poll() {
     [ -f "$saved/active" ] && [ ! -e request ] || return 0
     if [ "$role" = controller ]; then
-        visitor_publish . "$sync" || visitor_close
+        visitor_publish . "$sync" || guest_close
     elif [ "$transport" = none ] || [ "$sync" != applied ]; then
-        visitor_close
+        guest_close
     elif [ $((tick%5)) = 0 ] && clean_uci; then
         transfer_profile visitor >visitor.tmp && mv visitor.tmp visitor &&
-            visitor_apply || visitor_close
+            visitor_apply || guest_close
+    fi
+}
+
+# Additional segment snapshots travel only over an enrolled profile session.
+# The guest protocol stays independent for upgrades of an existing pair.
+zones_close() {
+    zones_reconnect=1
+    overlay_close "lnai$slot" && overlay_close "lniot$slot"
+}
+visitor_close() {
+    guest_close
+    zones_close
+}
+zones_valid() {
+    LC_ALL=C awk '
+        /[[:cntrl:]]/ { bad=1 }
+        NR%3==1 { enabled=$0!="off"; if (enabled && !/^radio[01]$/) bad=1; next }
+        !enabled { if ($0!="-") bad=1; next }
+        NR%3==2 && (length<1 || length>32) { bad=1 }
+        NR%3==0 && (length<8 || length>63 || /[^ -~]/) { bad=1 }
+        END { exit (bad || NR!=6) }' "$1" && [ "$(wc -l <"$1")" -eq 6 ]
+}
+zone_source() {
+    local name="$1" id="ln_$1" w="wireless.ln_$1" br="br-ln_$1" dev p found=0 enc=sae-mixed pmf=1
+    if [ "$(get "$w.disabled")" != 0 ]; then
+        printf 'off\n-\n-\n'
+        return
+    fi
+    if [ "$name" = iot ]; then enc=psk2+ccmp; pmf=0; fi
+    dev=$(get "$w.device") || return 1
+    case "$dev" in radio0|radio1) ;; *) return 1;; esac
+    [ "$(get "$w.network")" = "$id" ] && [ "$(get "$w.mode")" = ap ] &&
+    [ "$(get "$w.isolate")" = 1 ] && [ "$(get "$w.encryption")" = "$enc" ] &&
+    [ "$(get "$w.ieee80211w")" = "$pmf" ] && [ "$(get "network.$id.device")" = "$br" ] &&
+    [ "$(get "network.$id.auto")" = 1 ] && [ "$(get "firewall.$id.network")" = "$id" ] &&
+    [ "$(get "firewall.$id.input"):$(get "firewall.$id.forward")" = REJECT:REJECT ] &&
+    nft list chain inet fw4 "input_$id" | grep -q reject &&
+    nft list chain inet fw4 "forward_$id" | grep -q reject || return 1
+    for p in "/sys/class/net/$br/brif/"*; do
+        [ -e "$p" ] || return 1
+        case "${p##*/}" in
+            ln"$name"[123]) continue;;
+            lan1|lan3) ;;
+            *) [ -d "/sys/class/net/${p##*/}/phy80211" ] || return 1; found=1;;
+        esac
+        [ "$(cat "$p/isolated")" = 1 ] || bridge link set dev "${p##*/}" isolated on || return 1
+    done
+    [ "$found" = 1 ] && echo "$dev" && get "$w.ssid" && get "$w.key"
+}
+zone_tunnel() {
+    local name="$1" bridge="$2" path="$3" line=1 base=1741
+    if [ "$name" = iot ]; then line=4; base=1751; fi
+    if [ "$(sed -n "${line}p" "$path")" = off ]; then
+        overlay_close "ln$name$slot"
+    else
+        visitor_path "$bridge" "ln$name$slot" "$base"
+    fi
+}
+# During a 5 GHz CAC, the main profile may be unavailable while 6 GHz
+# still carries data. Keep only recently acknowledged, unchanged segments
+# on an authorized path. Recheck each bridge separately without writing UCI.
+zones_resume() {
+    local node="$1" ack="$1/zones.ok" stamp t name lines br current expected
+    [ "$transport" != none ] && clean_uci && [ -s "$ack" ] &&
+    zones_valid "$ack" && [ -s "$node/zones.time" ] || return 1
+    stamp=$(cat "$node/zones.time") || return 1
+    t=$(cut -d. -f1 /proc/uptime) || return 1
+    case "$stamp" in ''|*[!0-9]*) return 1;; esac
+    [ "$t" -ge "$stamp" ] && [ $((t-stamp)) -le 120 ] || return 1
+    # The two APs may run CAC consecutively. Only renew the existing
+    # authorization on a fresh, authenticated, identical reply. Local APs
+    # and their isolated ports still have to pass the checks below.
+    if [ "$role" = satellite ] && [ "$sync" != applied ] &&
+        [ $((tick%5)) = 0 ] && transfer_profile zones >zones.tmp; then
+        if ! cmp -s "$ack" zones.tmp; then
+            rm -f "$ack" "$node/zones.time" zones.tmp
+            return 1
+        fi
+        rm -f zones.tmp
+        echo "$t" >"$node/zones.time" || return 1
+    fi
+    for name in ai iot; do
+        if [ "$name" = ai ]; then lines=1,3p; else lines=4,6p; fi
+        br=
+        if [ "$role" = controller ]; then
+            if expected=$(sed -n "$lines" "$ack") &&
+                current=$(zone_source "$name") && [ "$current" = "$expected" ]; then
+                br=br-ln_$name
+            fi
+        elif sed -n "$lines" "$ack" | zone_stage "$name" verify; then
+            br=br-lns$name
+        fi
+        if [ -n "$br" ]; then
+            zone_tunnel "$name" "$br" "$ack" || return 1
+        else
+            overlay_close "ln$name$slot" || return 1
+        fi
+    done
+}
+zones_publish() {
+    local node="$1" tmp="$1/zones.next"
+    if [ "$2" != applied ]; then
+        zones_resume "$node"
+        return
+    fi
+    if ! { zone_source ai && zone_source iot; } >"$tmp" || ! zones_valid "$tmp"; then
+        rm -f "$tmp" "$node/zones"
+        zones_resume "$node"
+        return
+    fi
+    if ! cmp -s "$tmp" "$node/zones"; then
+        if ! cmp -s "$tmp" "$node/zones.ok"; then
+            zones_close && rm -f "$node/zones.ok" "$node/zones.time" || return 1
+        fi
+        mv "$tmp" "$node/zones" || return 1
+    else
+        rm -f "$tmp"
+    fi
+    if cmp -s "$node/zones" "$node/zones.ok"; then
+        zone_tunnel ai br-ln_ai "$node/zones" && zone_tunnel iot br-ln_iot "$node/zones" &&
+            cut -d. -f1 /proc/uptime >"$node/zones.time"
+    else
+        zones_close
+    fi
+}
+
+# The satellite only bridges frames. If the controller disables a segment,
+# leave assigned Ethernet ports on its disconnected bridge, never on the LAN.
+zone_stage() {
+    local name="$1" id="lns$1" net="network.lns$1" w="wireless.lns$1" ifn="seg$1"
+    local dev ssid key enc=sae-mixed pmf=1 br="br-lns$1" port
+    if [ "$name" = iot ]; then enc=psk2+ccmp; pmf=0; fi
+    IFS= read -r dev && IFS= read -r ssid && IFS= read -r key || return 1
+    if get "$w" >/dev/null; then
+        [ "$(get "$w.ifname")" = "$ifn" ] && [ "$(get "$w.network")" = "$id" ] &&
+        [ "$(get "${net}br.ln6001_segment")" = 1 ] || return 1
+    elif [ "$dev" = off ]; then
+        return 0
+    fi
+    if [ "$dev" = off ]; then
+        [ "${2:-}" != verify ] || return 1
+        if [ "$(get "$w.disabled")" != 1 ]; then
+            q set "$w.disabled=1" || return 1
+            radio_update=1
+        fi
+        return 0
+    fi
+    if ! get "$net" >/dev/null; then
+        [ "${2:-}" != verify ] || return 1
+        ! get "${net}br" >/dev/null && ! get "firewall.$id" >/dev/null &&
+        ! get "dhcp.$id" >/dev/null && [ ! -e "/sys/class/net/$br" ] || return 1
+        q batch >/dev/null <<EOF || return 1
+set firewall.$id=zone
+set firewall.$id.name=$id
+add_list firewall.$id.network=$id
+set firewall.$id.input=REJECT
+set firewall.$id.forward=REJECT
+set firewall.$id.output=REJECT
+set ${net}br=device
+set ${net}br.name=$br
+set ${net}br.type=bridge
+set ${net}br.ln6001_segment=1
+set ${net}br.bridge_empty=1
+set ${net}br.ipv6=0
+set $net=interface
+set $net.proto=none
+set $net.device=$br
+set $net.delegate=0
+EOF
+        net_update=1
+        return 0
+    fi
+    [ "$(get "$net.device")" = "$br" ] && [ "$(get "$net.proto")" = none ] &&
+    [ "$(get "${net}br.name")" = "$br" ] && [ "$(get "${net}br.ln6001_segment")" = 1 ] &&
+    [ "$(get "${net}br.ipv6")" = 0 ] && [ -d "/sys/class/net/$br/bridge" ] &&
+    [ -z "$(ip -o addr show dev "$br")" ] &&
+    nft list chain inet fw4 "input_$id" | grep -q reject &&
+    nft list chain inet fw4 "forward_$id" | grep -q reject || return 1
+    for port in "/sys/class/net/$br/brif/"*; do
+        [ -e "$port" ] || continue
+        case "${port##*/}" in
+            "$ifn"|lan1|lan3) [ "$(cat "$port/isolated")" = 1 ] || return 1;;
+            "ln$name$slot") ;;
+            *) return 1;;
+        esac
+    done
+    if [ "$(get "$w.ssid")" != "$ssid" ] || [ "$(get "$w.key")" != "$key" ] ||
+       [ "$(get "$w.device")" != "$dev" ] || [ "$(get "$w.disabled")" != 0 ]; then
+        [ "${2:-}" != verify ] || return 1
+        # Use stdin and quoted UCI values. Never interpret the received fields
+        # as shell code, pass secrets in argv or log them.
+        ssid=$(printf '%s' "$ssid" | sed "s/'/'\\\\''/g") || return 1
+        key=$(printf '%s' "$key" | sed "s/'/'\\\\''/g") || return 1
+        q batch >/dev/null <<EOF || return 1
+set $w=wifi-iface
+set $w.mode=ap
+set $w.network=$id
+set $w.ifname=$ifn
+set $w.device=$dev
+set $w.ssid='$ssid'
+set $w.key='$key'
+set $w.encryption=$enc
+set $w.ieee80211w=$pmf
+set $w.isolate=1
+set $w.bridge_isolate=1
+set $w.disabled=0
+EOF
+        radio_update=1
+        return 0
+    fi
+    [ "$(get "$w.mode")" = ap ] && [ "$(get "$w.encryption")" = "$enc" ] &&
+    [ "$(get "$w.ieee80211w"):$(get "$w.isolate"):$(get "$w.bridge_isolate")" = "$pmf:1:1" ] &&
+    [ -e "/sys/class/net/$br/brif/$ifn" ] && hostapd_cli -i "$ifn" status | grep -qx state=ENABLED
+}
+zones_apply() {
+    local net_update=0 radio_update=0
+    zones_valid zones || return 1
+    if ! { zone_stage ai && zone_stage iot; } <zones || ! clean_uci; then
+        q revert wireless || :
+        q revert network || :
+        q revert firewall || :
+        return 1
+    fi
+    if [ "$net_update" = 1 ]; then
+        q revert wireless || :
+        zones_close && q commit firewall && q commit network &&
+        ubus call network reload >/dev/null && /etc/init.d/firewall reload >/dev/null || return 1
+        return 1
+    fi
+    if [ "$radio_update" = 1 ]; then
+        zones_close && q commit wireless && wifi reload || return 1
+        return 1
+    fi
+    transfer_profile zones-ok >/dev/null &&
+        zone_tunnel ai br-lnsai zones && zone_tunnel iot br-lnsiot zones &&
+        { cmp -s zones zones.ok || atomic zones zones.ok; } &&
+        cut -d. -f1 /proc/uptime >zones.time
+}
+zones_poll() {
+    [ -f "$saved/active" ] && [ ! -e request ] || return 0
+    if [ "$role" = controller ]; then
+        zones_publish . "$sync" || zones_close
+    elif [ "$transport" = none ] || [ "$sync" != applied ]; then
+        zones_resume . || zones_close
+    elif { [ $((tick%5)) = 0 ] || [ "${zones_reconnect:-0}" = 1 ]; } && clean_uci; then
+        zones_reconnect=0
+        if transfer_profile zones >zones.tmp && mv zones.tmp zones; then
+            if ! cmp -s zones zones.ok; then rm -f zones.ok zones.time; fi
+            zones_apply || zones_resume . || zones_close
+        else
+            zones_resume . || zones_close
+        fi
     fi
 }

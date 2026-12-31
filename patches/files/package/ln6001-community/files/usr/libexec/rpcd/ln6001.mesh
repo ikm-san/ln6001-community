@@ -27,7 +27,7 @@ case "$1:$2" in
         IFS= read -r input
         command=$(jsonfilter -s "$input" -e '@.command' 2>/dev/null)
         case "$command" in
-            pair|cancel|leave|add|cancel-add)
+            pair|cancel|leave|add|cancel-add|width-auto|width-fixed)
                 if /usr/sbin/ln6001-mesh "$command" >/dev/null 2>&1; then
                     echo '{"ok":true}'
                 else

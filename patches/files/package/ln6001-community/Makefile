@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=ln6001-community
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=30
+PKG_RELEASE:=38
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/files $(CURDIR)/src
 
@@ -29,6 +29,9 @@ endef
 
 define Package/ln6001-community/install
 	$(CP) ./files/. $(1)/
+	# uhttpd requires public read permission on static assets, even with a private source umask.
+	find $(1)/www -type d -exec chmod 0755 {} +
+	find $(1)/www -type f -exec chmod 0644 {} +
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/mesh-profile $(1)/usr/libexec/ln6001-profile
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/mesh-ble $(1)/usr/libexec/ln6001-ble
 endef

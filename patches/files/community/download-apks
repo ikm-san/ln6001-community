@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RELEASES = {
     "apks": ("ikm-san/ln6001-community", "packages-v1",
              {"auto-ipoe", "ln6001-stock-board-data"}),
-    "suricata": ("ikm-san/openwrt-suricata", "v0.2.4",
+    "suricata": ("ikm-san/openwrt-suricata", "v0.2.5",
                  {"suricata", "suricata-ips", "luci-app-suricata", "luci-i18n-suricata-ja"}),
 }
 

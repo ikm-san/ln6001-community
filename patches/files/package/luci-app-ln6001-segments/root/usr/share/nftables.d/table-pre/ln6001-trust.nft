@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# One exact sender MAC, sender address and destination address per entry.
+# A failed refresh expires the permission, including for established flows.
+set ln6001_trust4 {
+	type ether_addr . ipv4_addr . ipv4_addr
+	flags timeout
+	timeout 12s
+	size 2048
+}
+set ln6001_trust6 {
+	type ether_addr . ipv6_addr . ipv6_addr
+	flags timeout
+	timeout 12s
+	size 2048
+}

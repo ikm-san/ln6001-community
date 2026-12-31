@@ -1,10 +1,11 @@
 # Building LN6001 OpenWrt Community Firmware
 
-Community Firmware 270101 uses OpenWrt SNAPSHOT `396cb9911d` and Linux 6.18.71.
+Community Firmware 270102 uses
+OpenWrt SNAPSHOT `396cb9911d` and Linux 6.18.71.
 For installation, use the [installation and update guide](release/INSTALL.md).
 See the [test results](QUALIFICATION.md) for coverage and limitations.
 Both profiles include transparent proxy support. The full profile includes
-Suricata IPS 0.2.4.
+Suricata IPS 0.2.5.
 
 ## Source and local inputs
 
@@ -29,10 +30,17 @@ the router until the administrator password is changed.
 With valid factory data and three fresh radio profiles, the router
 uses the factory SSID and Wi-Fi passphrase on all bands. The 2.4 and
 5 GHz APs use WPA2/WPA3 transition mode. The 6 GHz AP requires WPA3
-and protected management frames. Region, channel selection and DFS
-are unchanged. Invalid credentials or incomplete radio setup leave APs
-off. A missing or invalid factory administrator password locks the
-blank root account. Keep local console recovery available.
+and protected management frames.
+
+New standalone LN6001-JP radio profiles use automatic channel selection.
+They request 20 MHz on 2.4 GHz, 160 MHz on 5 GHz and 320 MHz on 6 GHz
+when supported. The factory region, DFS checks and 6 GHz preferred scanning
+channels still apply. An upgrade that keeps settings preserves existing radio
+profiles. Mesh pairing has its own channel and width settings.
+
+Invalid credentials or incomplete radio setup leave APs off. A missing or
+invalid factory administrator password locks the blank root account. Keep
+local console recovery available.
 
 Test a built image with `./community/test-firstboot` on a Linux host with
 Bubblewrap, QEMU user emulation and Python 3 with the crypt module.
@@ -50,7 +58,8 @@ A client can still have a separate DNS or forwarding problem.
 
 The Community release `ikm-san/ln6001-community` at `packages-v1` supplies
 Auto-IPoE 26.12.28 and the matching board data. The full profile also uses
-[Suricata IPS v0.2.4](https://github.com/ikm-san/openwrt-suricata/releases/tag/v0.2.4).
+the [Suricata v0.2.5 release](https://github.com/ikm-san/openwrt-suricata/releases/tag/v0.2.5).
+The checksums are in [suricata.sha256](suricata.sha256).
 The firmware build needs no Suricata source checkout.
 
 | Profile | Download packages | Configure |
@@ -89,19 +98,53 @@ a full queue drops excess packets. TCP can retry them. UDP traffic can
 lose datagrams. If the listener exits or the health check removes the
 queue, forwarding can continue without inspection. Check status in LuCI.
 
-Both profiles include the LuCI tools for Wi-Fi Segments, ad blocking,
+Both profiles include the LuCI tools for network segments, ad blocking,
 dynamic DNS, multiple WANs, UPnP, IPsec and Tailscale. They also include
 WireGuard, OpenVPN, ZeroTier and network diagnostics. Configure only
-the services you use. Wi-Fi Segments can stage separate guest, IoT,
+the services you use. Network segments can stage separate guest, IoT,
 AI and work networks. Validate isolation with real clients on each network
 before relying on it. Mesh is opt-in.
 
-For separate AI and IoT Wi-Fi, enable each profile in Wi-Fi Segments.
-IoT uses `192.168.71.0/24` and AI uses `192.168.74.0/24`. Each bridge has
-its own DHCP range. Only IPv4 Internet forwarding and router DNS and DHCP
-are enabled. The profiles do not change Ethernet port assignments.
+In **Network → Network segments**, enable AI or IoT on the controller.
+IoT uses `192.168.71.0/24` and AI uses `192.168.74.0/24`. On either mesh node
+you can assign LAN1 or LAN3 to an enabled network. Renew the client’s
+address after moving it. Keep LAN2 available for management.
 
-For IoT-only inspection, clear individual LAN interface selections and choose only `IoT (ln_iot)` under LAN zones. Apply the settings and confirm the main LAN is absent from the active interfaces.
+Both networks use the WAN firewall zone for internet access. Each needs
+a separate delegated `/64` for IPv6 internet. With a single `/64`, the main
+LAN keeps it and AI and IoT use IPv4 for internet access. Local IPv6
+addresses may still appear on devices.
+
+AI and IoT clients cannot start connections to the main LAN. They are
+also isolated from one another.
+
+### Trusted Devices
+
+On the controller, enable IoT in **Network → Network segments** and apply
+the change. Open **Network → Trusted Devices**. Add the main LAN phone or
+computer first and its IoT accessory second. Choose **Allow access** to
+let that client initiate TCP or UDP connections to the accessory on any
+port. The accessory can reply. AI has no exceptions. Up to 16 device pairs
+are supported. Leave software and hardware flow offloading disabled.
+
+Both **Allow access** and **Smart Home Discovery** start off. If needed,
+enable discovery for the selected pairs and use **Save & Apply**.
+Only AirPlay, RAOP and HomeKit service queries are supported. Discovery
+requires a complete service response. Some products need the same subnet,
+extra services or a connection back to the phone. Keep those devices on
+the main LAN. This feature does not guarantee playback or pairing.
+
+The router uses MAC addresses and the current IPv4 and IPv6 neighbors on
+each network. Connect both devices first. If a device rotates its Wi-Fi
+address, update the pair. MAC addresses identify devices on the local
+network and do not authenticate them. To revoke access, remove the pair
+and apply the change.
+
+### Suricata
+
+For IoT-only inspection, clear individual LAN interface selections and
+choose only `IoT (ln_iot)` under LAN zones. Apply the settings and confirm
+the main LAN is absent from the active interfaces.
 Select IDS for alerts or IPS to also block selected signatures. Check the
 active interfaces after applying. The selected zones also limit optional
 router DNS inspection. Unselected networks retain their firewall policy.
@@ -261,6 +304,20 @@ python3 -B community/test-dhcp-probe.py
 python3 -B community/test-wps.py
 node community/test-setup.js
 node community/test-segments.js
+node community/test-trust.js
+node community/test-sqm-presets.js
+sh community/test-mesh-width
+(
+  set -e
+  src=package/luci-app-ln6001-segments/src
+  testdir=$(mktemp -d)
+  trap 'rm -f "$testdir/bonjour" "$testdir/trust" && rmdir "$testdir"' EXIT
+  for t in bonjour trust; do
+    cc -O2 -std=c99 -Wall -Wextra -Werror -I"$src" \
+      "community/test-$t.c" "$src/bonjour.c" -o "$testdir/$t"
+    "$testdir/$t"
+  done
+)
 python3 -B community/test-internet.py
 python3 -B community/test-upgrade.py \
     --image bin/targets/qualcommbe/ipq95xx/*linksys_ln6001*sysupgrade.bin
@@ -350,6 +407,9 @@ WPA2/WPA3 mixed mode with optional management frame protection.
    actual width on both nodes with `iw dev`. Rebooting or upgrading
    preserves the width preference. The Mesh page shows each active
    channel width and the rates reported for the peer. Rates are not additive.
+   Automatic width adjustment is off by default. **Use automatic widths**
+   in **Status → Mesh** lets the controller narrow the channels when the
+   signal stays weak or the channel stays busy. A change can interrupt traffic.
    If the 5 GHz AP reports a persistent disabled state after pairing, the
    service can retry once at 80 MHz without changing the stored preference.
    A running CAC, missing status or a busy channel alone cannot trigger it.

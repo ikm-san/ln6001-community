@@ -10,6 +10,7 @@ export LC_ALL=C
 . /usr/libexec/ln6001-mesh-ports
 . /usr/libexec/ln6001-mesh-roam
 . /usr/libexec/ln6001-mesh-guest
+. /usr/libexec/ln6001-mesh-width
 tool=/usr/libexec/ln6001-profile
 service=/etc/init.d/ln6001-mesh
 role=off
@@ -45,6 +46,7 @@ station_metrics() {
         }
         $1=="Station" {emit(); a=$2; s=tx=rx="null"}
         $1=="signal:" && $2~/^-[1-9][0-9]*$/ && $2>=-127 {s=$2}
+        $1=="signal" && $2=="avg:" && s=="null" && $3~/^-[1-9][0-9]*$/ && $3>=-120 {s=$3}
         $2=="bitrate:" && $4=="MBit/s" && $3~/^[1-9][0-9]*(\.[0-9]+)?$/ {
             if ($1=="tx") tx=$3
             if ($1=="rx") rx=$3
@@ -66,6 +68,12 @@ status() {
             printf '{"widths":%s,' "$(widths)"
         else
             printf '{'
+        fi
+        if [ "$role" = controller ] && [ -f "$saved/active" ]; then
+            printf '"width_mode":"%s","width_state":"%s",' "${width_mode:-fixed}" "${width_state:-fixed}"
+            if [ -n "${width_load:-}" ]; then
+                printf '"width_busy":[%d,%d],' "${width_load% *}" "${width_load#* }"
+            fi
         fi
         printf '"role":"%s","state":"%s","transport":"%s","links":[%s],"peers":[%s],"sync":"%s","reason":"%s",' \
             "$role" "$1" "$transport" "$links" "$peers" "$sync" "${2:-}"
@@ -140,7 +148,7 @@ case "${1:-}" in
             isolate_port
         fi
         exit 0;;
-    pair|join|cancel|leave|add|cancel-add|run) ;;
+    pair|join|cancel|leave|add|cancel-add|width-auto|width-fixed|run) ;;
     *) echo 'ln6001-mesh pair | cancel | add | cancel-add | leave'; exit 2;;
 esac
 mkdir -p "$dir/delta"
@@ -149,6 +157,7 @@ if [ "$1" != run ]; then
     exec 9>"$dir/action"
     flock -n 9 || exit 1
     case "$1" in
+        width-auto|width-fixed) width_setting "$1"; exit $?;;
         add|cancel-add) request_member "$1"; exit $?;;
         pair|join)
             [ ! -e owner ] && [ ! -e request ] && [ ! -e "$saved" ] || exit 1
@@ -496,7 +505,7 @@ observe() {
     transport=wireless
 }
 # Deliver both affiliated radio addresses inside the authenticated profile.
-# A restarted satellite can then validate a missing link before roaming to it.
+# A restarted satellite can then validate a missing link before rejoining it.
 affiliates() {
     local n cfg freq address
     for n in 0 1; do
@@ -560,7 +569,7 @@ startup_fetch() {
         if [ "$fetch_failures" -ge 3 ]; then
             startup_retry=0
             logger -t ln6001-mesh 'Retrying backhaul after sync timeout'
-            station reattach >/dev/null || :
+            /usr/libexec/ln6001-mlo retry-pair >/dev/null || :
         fi
     else
         fetch_failures=0
@@ -611,7 +620,7 @@ supervise() {
     fi
     # The first association can predate the beacon on the other band.
     if [ "$state" = degraded ] && [ -z "$monitor" ] && [ $((tick%4)) = 0 ]; then
-        station scan freq=5180,6135 >/dev/null 2>&1 || :
+        station scan TYPE=ONLY freq=5180,6135 >/dev/null 2>&1 || :
     fi
     if [ -n "$links" ] && [ -z "$monitor" ] && [ "$tick" -ge "$retry" ] &&
        [ -s affiliates ] && [ -f "$saved/active" ]; then
@@ -688,7 +697,7 @@ while sleep 1; do
     fi
     width_watch "$now"
     observe
-    # A one-link roam can briefly withdraw the peer. Stop forwarding at
+    # Rejoining the pair can briefly withdraw the peer. Stop forwarding at
     # once, but recheck authorization before tearing the tunnel down.
     if [ -z "$links" ] && [ "$wired" = 0 ] && [ -e owns-radio ] &&
         [ -e /sys/class/net/mesh-wifi/master ] &&
@@ -726,7 +735,9 @@ while sleep 1; do
     fi
     if [ "$role" = controller ]; then controller_sync; else satellite_sync; fi
     visitor_poll || :
+    zones_poll || :
     group_poll
+    width_poll "$now" || :
     if [ -f "$saved/active" ] && [ $((tick%6)) = 0 ]; then neighbor_exchange || :; fi
     if [ "$sync" = applied ] && [ -n "$links" ] && [ -e request ]; then
         [ ! -e stopping ] || exit 0

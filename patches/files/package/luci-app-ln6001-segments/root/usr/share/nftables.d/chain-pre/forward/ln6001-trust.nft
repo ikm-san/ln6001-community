@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Check the current pair on every packet, before fw4's established-flow rule.
+iifname "br-lan" oifname "br-ln_iot" ct status dnat counter drop
+iifname "br-lan" oifname "br-ln_iot" ct direction original ct state { new, established } meta l4proto { tcp, udp } ether saddr . ip saddr . ip daddr @ln6001_trust4 counter accept
+iifname "br-lan" oifname "br-ln_iot" ct direction original ct state { new, established } meta l4proto { tcp, udp } ether saddr . ip6 saddr . ip6 daddr @ln6001_trust6 counter accept
+# A wider rule later in the chain cannot open either managed network.
+iifname "br-lan" oifname { "br-ln_iot", "br-ln_ai" } counter drop

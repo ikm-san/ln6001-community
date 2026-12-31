@@ -16,7 +16,7 @@ the upstream tree.
 | `replace` | Supply the complete replacement for one upstream PPE patch. |
 
 [files/](files/) mirrors new paths, including [Community scripts](files/community/),
-[board services](files/package/ln6001-community/) and [LuCI segments](files/package/luci-app-ln6001-segments/).
+[board services](files/package/ln6001-community/) and [network segments and Trusted Devices](files/package/luci-app-ln6001-segments/).
 These files are copied without replacing existing source. The generated
 README and version files belong to the firmware source distribution.
 
@@ -29,7 +29,7 @@ Use five digits followed by a descriptive name. Keep filenames and
 | --- | --- | --- |
 | 1xxxx | SDK and device support | 10010 build, 10020 board, 10030 images, 10040 Community A/B and stock recovery |
 | 2xxxx | Drivers and wireless stack | 20040 wireless packaging, 20327 Ethernet, 20400 ath12k, 20611 cfg80211, 20957 ath11k |
-| 3xxxx | Packages and feeds | 30010 feeds, 30020 prplMesh, 30050 Wi-Fi and hostapd, 30060 MAP-E, 30070 DHCP probe recovery |
+| 3xxxx | Packages and feeds | 30010 feeds, 30020 prplMesh, 30050 Wi-Fi and hostapd, 30060 MAP-E, 30070 DHCP probe recovery, 30080 delegated IPv6 on network creation, change and removal, end-relative /64 selection |
 
 For native patches, use the original number in the last four digits
 when available. Keep the exact destination filename in the series even
@@ -79,7 +79,7 @@ that directory for repeated make commands. To regenerate, move the
 old generated directory aside first and preserve any local work.
 
 Run `./patches/prepare --check` to compare a temporary reconstruction
-with the 270101 release reference, even when a build already exists. The fingerprints
+with the 270102 release reference, even when a build already exists. The fingerprints
 cover relative paths, file contents, executable flags and symlink targets.
 The check does not download packages, compile or change an existing build.
 

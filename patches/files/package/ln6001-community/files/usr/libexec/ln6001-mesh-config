@@ -140,7 +140,7 @@ eligible() {
     [ ! -e /sys/class/net/lnwg ] || die port
     ip -4 route show match 169.254.240.0/28 | grep -qv '^default ' && die busy
     [ "$(get network.lan.device)" = br-lan ] && [ -d /sys/class/net/br-lan/bridge ] || die unsupported
-    for s in lnvisit lnvisitbr lnmesh lnmeshbr lnleaf lnleafbr lnprofile lnwire lnwiredev lnhandshake; do
+    for s in lnvisit lnvisitbr lnsai lnsaibr lnsiot lnsiotbr lnmesh lnmeshbr lnleaf lnleafbr lnprofile lnwire lnwiredev lnhandshake; do
         ! get "network.$s" >/dev/null && ! get "firewall.$s" >/dev/null || die busy
     done
     [ "$(uci -q show wireless | grep -c '=wifi-iface$')" = 3 ] || die unsupported
@@ -210,7 +210,8 @@ release_port() {
 purge_session() {
     rm -rf original delta node2 node3
     rm -f join.mld leaf.mld invitation joined add cancel-add *.nr reports
-    rm -f visitor visitor.tmp visitor.next visitor.ok
+    rm -f visitor visitor.tmp visitor.next visitor.ok zones zones.tmp zones.next zones.ok zones.time
+    [ -f "$saved/active" ] || rm -f limit5 limit6
     rm -f force80 uplink uplink.new ble-result private peer public profile confirmed frame addresses affiliates sent-* incoming secret status next check previous pending current before candidate
     rm -f request owner
 }
@@ -392,7 +393,7 @@ leave_pair() {
                 restore_radio
                 continue
             fi
-            for s in lnvisit lnvisitbr lnmesh lnmeshbr lnleaf lnleafbr lnprofile lnwire lnwiredev lnhandshake; do
+            for s in lnvisit lnvisitbr lnsai lnsaibr lnsiot lnsiotbr lnmesh lnmeshbr lnleaf lnleafbr lnprofile lnwire lnwiredev lnhandshake; do
                 uci -q -c "$tmp" -t "$tmp/delta" delete "$f.$s" || :
             done
             if [ "$f" = network ]; then
@@ -404,6 +405,7 @@ leave_pair() {
     done
     sync
     port_free && leaf_ports_can_leave || return 1
+    rm -f limit5 limit6
     mv "$saved/active" "$saved/leaving"
     sync
     restore

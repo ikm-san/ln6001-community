@@ -135,19 +135,21 @@ static int publish(SSL *tls)
 	frame[1] = n;
 	if (n && SSL_write(tls, frame, n+2) == n+2 && receive(tls, &reply, 1)) {
 		/* Optional, separate from the original enrollment frame. */
-		if (reply == 'W' && !access("confirmed",F_OK) && !access("peer",F_OK)) {
+		int zones = reply == 'T' || reply == 'S';
+		const char *path = zones ? "zones" : "visitor";
+		if ((reply == 'W' || reply == 'T') && !access("confirmed",F_OK) && !access("peer",F_OK)) {
 			unsigned char applied[LIMIT];
 			unlink(name);
-			if (link("visitor",name)) return 0;
+			if (link(path,name)) return 0;
 			n = load(name, frame+2);
 			int ok = n && receive(tls,applied,n) && !memcmp(applied,frame+2,n)
-				&& !rename(name,"visitor.ok");
+				&& !rename(name, zones ? "zones.ok" : "visitor.ok");
 			unlink(name);
 			return ok && SSL_write(tls,"Y",1)==1;
 		}
-		if (reply == 'V' && !access("confirmed",F_OK) && !access("peer",F_OK)) {
+		if ((reply == 'V' || reply == 'S') && !access("confirmed",F_OK) && !access("peer",F_OK)) {
 			unlink(name);
-			n = load("visitor", frame+2);
+			n = load(path, frame+2);
 			if (!n) return 0;
 			frame[0] = n >> 8;
 			frame[1] = n;
@@ -181,13 +183,13 @@ static int download(SSL *tls, int confirm)
 	if (!receive(tls, data, 2)) return 0;
 	int n = (data[0] << 8) | data[1];
 	if (!n || n >= LIMIT || !receive(tls, data, n)) return 0;
-	if (confirm==4) {
-		n = load("visitor",local);
-		return n && SSL_write(tls,"W",1)==1 && SSL_write(tls,local,n)==n &&
+	if (confirm==4 || confirm==6) {
+		n = load(confirm==6 ? "zones" : "visitor",local);
+		return n && SSL_write(tls,confirm==6 ? "T" : "W",1)==1 && SSL_write(tls,local,n)==n &&
 			receive(tls,data,1) && data[0]=='Y';
 	}
-	if (confirm==3) {
-		if (SSL_write(tls,"V",1)!=1 || !receive(tls, data, 2)) return 0;
+	if (confirm==3 || confirm==5) {
+		if (SSL_write(tls,confirm==5 ? "S" : "V",1)!=1 || !receive(tls, data, 2)) return 0;
 		n = (data[0] << 8) | data[1];
 		return n>0 && n<LIMIT && receive(tls,data,n) &&
 			fwrite(data,1,n,stdout)==(size_t)n && !fflush(stdout);
@@ -223,6 +225,8 @@ int main(int argc, char **argv)
 {
 	if (argc != 2 && argc != 3) return 2;
 	int serving = !strcmp(argv[1],"serve"), confirm = !strcmp(argv[1],"confirm");
+	if (!strcmp(argv[1],"zones-ok")) confirm=6;
+	if (!strcmp(argv[1],"zones")) confirm=5;
 	if (!strcmp(argv[1],"visitor-ok")) confirm=4;
 	if (!strcmp(argv[1],"visitor")) confirm=3;
 	if (!strcmp(argv[1],"neighbors")) confirm=2;

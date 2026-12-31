@@ -21,7 +21,7 @@ both layouts. Long Japanese names and IPv6 addresses must wrap within the view.
 
 * Driver and factory records decide radio availability. A view may narrow the
   choices, never override a country, channel restriction, calibration or DFS.
-* [Wi-Fi Segments](package/luci-app-ln6001-segments/htdocs/luci-static/resources/view/network/ln6001-segments.js) uses the current
+* [Network segments](package/luci-app-ln6001-segments/htdocs/luci-static/resources/view/network/ln6001-segments.js) uses the current
   network, wireless, DHCP and firewall configuration. Check for conflicts
   again at save time. Keep the administrator's existing networks intact.
   Stage changes for the normal LuCI confirmation flow.
@@ -78,3 +78,34 @@ Pair, Add and Leave require a native confirmation
 that describes the Wi-Fi interruption. Keep Cancel pairing available during
 discovery. Preserve keyboard focus across polls. Check both languages on a
 phone, including failed reads and a change of state while a dialog is open.
+
+## Network segments
+
+Configure AI and IoT on the controller. Show LAN1 and LAN3 assignments as
+native LuCI selectors on each router. LAN2 must stay available for local
+management and LAN4 keeps its backhaul role in a mesh. Never convert a
+custom VLAN or return a disconnected segment to the main LAN automatically.
+Warn about the need to renew addresses. Do not imply IPv6 is usable until
+the router has a separate prefix for that segment. Save the AI and IoT
+subnets as offsets from the end of the active delegation. No WAN prefix
+is required when configuring the networks. Subnet zero stays available
+for the main LAN.
+
+## Trusted Devices
+
+Use the native LuCI form under **Network → Trusted Devices** on the controller.
+List the main LAN client first and the IoT device second. Allow a typed MAC
+address or a known device. Keep Allow access and Smart Home Discovery off
+by default. Explain who can start a connection. Pairing two devices does
+not give the IoT device access to other clients. AI has no exceptions.
+Removing the last pair or disabling access also disables discovery.
+Show a reason when access is unavailable. On a satellite, direct the user
+to the controller without showing editable fields. Retain the standard
+LuCI actions and allow the Japanese Reset label to wrap on narrow screens.
+
+## Community settings
+
+- Mesh keeps the existing controller actions and confirmation dialog. Show the active link widths separately from the width policy. The controller alone can enable automatic changes. Show the airtime estimate per radio only when both counter samples are usable. Explain that a change may interrupt service.
+- Network → IPoE SQM presets stages one named queue through the LuCI pending changes bar. Preserve custom queues. Use measured speeds, show both calculated limits and keep shaping off until enabled. Let the standard actions wrap in narrow Japanese layouts.
+- System → Community Firmware checks GitHub only on request. Show the installed version and distinguish development builds from published versions. A failed lookup clears the result. Offer the release page and keep installation in the standard firmware workflow.
+- Preview exactly the filtered report that will be saved. Reports stay local. Accept only enumerated states and coarse ranges, even for unexpected device output. Keep identifiers, addresses, credentials and raw logs out of the report.

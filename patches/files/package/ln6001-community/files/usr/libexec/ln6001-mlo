@@ -39,15 +39,15 @@ eligible() {
 }
 # JP radar monitoring can reject a scan that includes the 5 GHz radio.
 # The paired 6 GHz PSC reports both affiliates. Still check both addresses
-# and freshness before roaming, and never leave a live link during CAC.
+# and freshness before rejoining, and never leave a live link during CAC.
 paired_scan() {
     local radio
     radio=$(get wireless.default_radio1.device) || return 1
     paired_width=$(get "wireless.$radio.htmode") || return 1
     if [ "$paired_width" = EHT160 ]; then
-        cli scan freq=6135 "$@"
+        cli scan "$@" freq=6135
     else
-        cli scan freq=5180,6135 "$@"
+        cli scan "$@" freq=5180,6135
     fi
 }
 associated() {
@@ -75,8 +75,25 @@ links() {
     done
     [ "$found" = "$((mask))" ]
 }
+restore_pair() {
+    # A live roam can leave packets queued against the previous peer.
+    # Let the controller release that association before authenticating again.
+    cli list_networks | awk -F '\t' 'NR>1 {n++; if ($4=="[CURRENT]") current++}
+        END {exit !(n==1 && current==1)}' || return 1
+    # CAC may have begun during the scan. An unknown state must wait too.
+    hostapd_cli -i front1 status 2>/dev/null | grep -qx state=ENABLED || return 1
+    echo restore-pair
+    (
+        trap 'cli reconnect >/dev/null || :' EXIT
+        trap 'exit 1' INT TERM
+        cli disconnect | grep -qx OK || exit 1
+        sleep 1
+        cli reconnect | grep -qx OK || exit 1
+        trap - EXIT
+    )
+}
 # wpa_cli action mode. Only discard stale scan entries on this station.
-if [ "$#" -gt 0 ]; then
+if [ "$#" -gt 0 ] && [ "$1" != retry-pair ]; then
     [ "$1" = "$iface" ] && [ "${2:-}" = DISCONNECTED ] || exit 0
     owner=$(cat "$state/owner") || exit 1
     [ -n "$owner" ] && [ "$owner" = "${LN6001_MLO_PID:-}" ] || exit 1
@@ -93,6 +110,12 @@ echo "$initial" | while read -r pair; do
 done || exit 1
 [ "$(echo "$peers" | awk '{print $1}' | xargs)" = '5180 6135' ] || exit 1
 [ "$(echo "$peers" | awk '{print $2}' | sort -u | wc -l)" -eq 2 ] || exit 1
+# The mesh supervisor can request one retry after the saved two-link
+# connection fails to carry its settings exchange. Leave its monitor intact.
+if [ "$#" -gt 0 ]; then
+    [ "$#" = 1 ] && [ "$initial" = "$peers" ] && restore_pair || exit 1
+    exit 0
+fi
 if [ -d "$state" ]; then
     # A worker killed without a signal handler must not prevent rearming.
     old=$(cat "$state/owner" 2>/dev/null || :)
@@ -124,6 +147,7 @@ echo "$$" > "$state/owner"
 chgrp network "$state/owner"
 chmod 0640 "$state/owner"
 echo armed
+roam_interval=60
 next=0
 scan_at=0
 quick=2
@@ -151,7 +175,7 @@ while sleep 2 && kill -0 "$parent" && kill -0 "$monitor" && eligible; do
     scan_at=0
     quick=2
     [ "$current" != "$peers" ] || continue
-    # Do not roam away from a working 6 GHz link while the local AP is in CAC.
+    # Do not disconnect from a working 6 GHz link while the local AP is in CAC.
     if [ "$current" = "$(echo "$peers" | tail -n 1)" ] &&
         hostapd_cli -i front1 status 2>/dev/null | grep -qx state=DFS; then
         continue
@@ -161,7 +185,8 @@ while sleep 2 && kill -0 "$parent" && kill -0 "$monitor" && eligible; do
     [ "$now" -ge "$next" ] && associated || continue
     # Bound both the scan rate while a link is absent and any intervention.
     next=$((now+10))
-    paired_scan | grep -qx OK || continue
+    # A normal scan can select a new AP before the checks below.
+    paired_scan TYPE=ONLY | grep -qx OK || continue
     sleep 2
     fresh=$(cli bss RANGE=ALL MASK=0x206 | awk -F= '
         /^bssid=/{b=tolower($2); f=""}
@@ -174,10 +199,15 @@ while sleep 2 && kill -0 "$parent" && kill -0 "$monitor" && eligible; do
     live=$(links) || continue
     if [ "$live" = "$peers" ]; then echo scan-restored; continue; fi
     [ "$live" = "$current" ] && eligible && associated && kill -0 "$monitor" || continue
-    addr=$(echo "$peers" | grep -Fxv "$current" | awk '{print $2}')
-    echo targeted-roam
-    next=$((now+60))
-    cli roam "$addr" | grep -qx OK || continue
+    # A fresh link can already forward while the controller is still
+    # reconfiguring its other AP. Give it the same grace period as a
+    # requested reconnect. Scans and recovery from a full loss stay immediate.
+    iw dev "$iface" station dump 2>/dev/null | awk -v wait_s="$roam_interval" '
+        $1 == "connected" && $2 == "time:" && $3 ~ /^[0-9]+$/ { n++; age=$3 }
+        END { exit !(n == 1 && age >= wait_s) }
+    ' || continue
+    next=$((now+roam_interval))
+    restore_pair || continue
     sleep 9
     if ! associated || [ "$(links)" != "$peers" ]; then echo degraded; continue; fi
     echo restored

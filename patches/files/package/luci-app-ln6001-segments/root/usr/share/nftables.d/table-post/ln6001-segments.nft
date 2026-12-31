@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Run before fw4 accepts established flows or port forwards. Keep the
+# controller LAN, satellite management and all segment bridges separate
+# across a DHCP renewal, a port move or a change of backhaul.
+chain ln6001_segment_egress {
+	oifname { "br-lan", "br-leaf", "br-mesh", "br-uplink", "br-ln_guest", "br-ln_work", "br-ln_iot", "br-ln_ai", "br-lnsai", "br-lnsiot" } counter drop
+	ct status dnat counter drop
+}
+chain ln6001_segment_forward {
+	type filter hook forward priority filter - 5; policy accept;
+	# A device may reply only to a connection initiated by its paired controller.
+	iifname "br-ln_iot" oifname "br-lan" ct status dnat counter drop
+	iifname "br-ln_iot" oifname "br-lan" ct direction reply ct state established meta l4proto { tcp, udp } ether saddr . ip saddr . ip daddr @ln6001_trust4 counter return
+	iifname "br-ln_iot" oifname "br-lan" ct direction reply ct state established meta l4proto { tcp, udp } ether saddr . ip6 saddr . ip6 daddr @ln6001_trust6 counter return
+	iifname { "br-ln_iot", "br-ln_ai", "br-lnsai", "br-lnsiot" } jump ln6001_segment_egress
+}

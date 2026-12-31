@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Only active while a trust policy is running. Check the chosen destination
+# MAC after ARP or NDP resolution. The forwarding rules check the sender.
+# The same two directional tuples are used here in reverse order.
+table bridge ln6001_trust {
+	set pairs4 { type ipv4_addr . ipv4_addr; flags timeout; timeout 15s; size 2048; }
+	set peers4 { type ether_addr . ipv4_addr . ipv4_addr; flags timeout; timeout 15s; size 2048; }
+	set pairs6 { type ipv6_addr . ipv6_addr; flags timeout; timeout 15s; size 2048; }
+	set peers6 { type ether_addr . ipv6_addr . ipv6_addr; flags timeout; timeout 15s; size 2048; }
+	chain check {
+		type filter hook output priority filter; policy accept;
+		ip saddr . ip daddr @pairs4 ether daddr . ip daddr . ip saddr != @peers4 counter drop
+		ip6 saddr . ip6 daddr @pairs6 ether daddr . ip6 daddr . ip6 saddr != @peers6 counter drop
+	}
+}

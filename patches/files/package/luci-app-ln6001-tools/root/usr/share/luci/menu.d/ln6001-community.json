@@ -1,0 +1,8 @@
+{
+    "admin/system/ln6001-community": {
+        "title": "Community Firmware",
+        "order": 69,
+        "action": { "type": "view", "path": "system/ln6001-community" },
+        "depends": { "acl": [ "ln6001-tools-community" ] }
+    }
+}

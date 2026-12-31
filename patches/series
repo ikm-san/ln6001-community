@@ -24,3 +24,4 @@ copy 30020-prplmesh.patch community/prplmesh.patch
 apply 30050-wifi-and-hostapd.patch
 apply 30060-map-e.patch
 apply 30070-general-dnsmasq-retry-interrupted-probe.patch
+copy 30080-general-netifd-refresh-new-prefix-assignments.patch package/network/config/netifd/patches/080-refresh-new-prefix-assignments.patch

@@ -1,5 +1,5 @@
 diff --git a/package/network/config/wifi-scripts/Makefile b/package/network/config/wifi-scripts/Makefile
-index f41a4f2..c844bd3 100644
+index f41a4f2..296d5ae 100644
 --- a/package/network/config/wifi-scripts/Makefile
 +++ b/package/network/config/wifi-scripts/Makefile
 @@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
@@ -7,7 +7,7 @@ index f41a4f2..c844bd3 100644
  PKG_NAME:=wifi-scripts
  PKG_VERSION:=1.0
 -PKG_RELEASE:=13
-+PKG_RELEASE:=15
++PKG_RELEASE:=17
  PKG_LICENSE:=GPL-2.0
  
  PKG_MAINTAINER:=Felix Fietkau <nbd@nbd.name>
@@ -15,7 +15,7 @@ diff --git a/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless
 index 3f79ed2..d088ab1 100755
 --- a/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
 +++ b/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
-@@ -208,6 +208,45 @@ function setup() {
+@@ -208,6 +208,55 @@ function setup() {
  	delete config.hwmode;
  
  	validate('device', config);
@@ -57,6 +57,16 @@ index 3f79ed2..d088ab1 100755
 +				break;
 +			}
 +		}
++		if (iso == 'JP' && (config.band == '5g' || config.band == '6g') &&
++		    trim(fs.readfile('/etc/ln6001-mesh/active') || '') == 'controller' &&
++		    length(filter(configs, (c) => c.ifname == 'mlap10'))) {
++			if (config.band == '5g' && config.channel == 36 && config.htmode == 'EHT160' &&
++			    fs.access('/var/run/ln6001-mesh/limit5'))
++				config.htmode = 'EHT80';
++			if (config.band == '6g' && config.channel == 37 && config.htmode == 'EHT320' &&
++			    fs.access('/var/run/ln6001-mesh/limit6'))
++				config.htmode = 'EHT160';
++		}
 +	}
  	setup_phy(data.phy, data.config, data.data);
  
@@ -96,19 +106,26 @@ index 67a21e3..28cde2e 100755
  	else
  		ubus -S call $ubusobj wps_start && wps_done=1
 diff --git a/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc b/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc
-index da5d097..35301e8 100644
+index da5d097..3104504 100644
 --- a/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc
 +++ b/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc
-@@ -115,6 +115,15 @@ for (let phy_name, phy in wlan) {
+@@ -115,6 +115,22 @@ for (let phy_name, phy in wlan) {
  		if (provision_country)
  			country = provision_country;
  
 +		if (trim(readfile('/tmp/sysinfo/board_name') || '') == 'linksys,ln6001' &&
 +		    readfile('/lib/preinit/81_ln6001_region')) {
 +			country = trim(readfile('/tmp/ln6001-radio/country') || '');
-+			// Never seed a new 6 GHz radio with the special 5935 MHz channel.
-+			if (band_name == '6g')
++			// Never seed 6 GHz with channel 2. JP uses ACS on all three bands.
++			if (country == 'JP' || band_name == '6g')
 +				channel = 'auto';
++			// max_width stops at 160. Only request advertised EHT modes.
++			if (country == 'JP' && band.eht && type(band.modes) == 'array') {
++				if (band_name == '6g' && index(band.modes, 'EHT320') >= 0)
++					htmode = 'EHT320';
++				else if (band_name in ['5g', '6g'] && index(band.modes, 'EHT160') >= 0)
++					htmode = 'EHT160';
++			}
 +			defaults = null;
 +		}
 +
@@ -116,7 +133,6 @@ index da5d097..35301e8 100644
  			defaults = null;
  
 diff --git a/package/network/services/hostapd/Makefile b/package/network/services/hostapd/Makefile
-index 708271d..2d19fd0 100644
 --- a/package/network/services/hostapd/Makefile
 +++ b/package/network/services/hostapd/Makefile
 @@ -5,7 +5,7 @@
@@ -124,14 +140,14 @@ index 708271d..2d19fd0 100644
  
  PKG_NAME:=hostapd
 -PKG_RELEASE:=6
-+PKG_RELEASE:=12
++PKG_RELEASE:=13
  
  PKG_SOURCE_URL:=https://w1.fi/hostap.git
  PKG_SOURCE_PROTO:=git
 diff --git a/package/network/services/hostapd/files/hostapd.uc b/package/network/services/hostapd/files/hostapd.uc
 --- a/package/network/services/hostapd/files/hostapd.uc
 +++ b/package/network/services/hostapd/files/hostapd.uc
-@@ -4,6 +4,35 @@
+@@ -4,6 +4,53 @@
  import { wdev_remove, is_equal, vlist_new, phy_is_fullmac, phy_open, wdev_set_radio_mask, wdev_set_up, macaddr_keep, macaddr_sync, macaddr_sync_defer, macaddr_sync_entry, macaddr_release_defer, macaddr_mbssid, mld_prev_match } from "common";
  
  let ubus = libubus.connect(null, 60);
@@ -141,7 +157,7 @@ diff --git a/package/network/services/hostapd/files/hostapd.uc b/package/network
 +function ln6001_hold_ap(config, iface, previous, args)
 +{
 +	if (args.frequency || (args.up && !args.no_link) ||
-+		!config.radio.channel_follow || length(config.bss) != 1)
++		!config.radio.channel_follow || !length(config.bss))
 +		return false;
 +
 +	let name = config.bss[0].ifname;
@@ -155,6 +171,24 @@ diff --git a/package/network/services/hostapd/files/hostapd.uc b/package/network
 +		iface.freq_running()?.frequency != fixed)
 +		return false;
 +
++	// Only the managed satellite networks may share the fixed 5 GHz AP.
++	// A custom, detached or duplicated BSS follows the regular handler.
++	if (length(config.bss) > 1) {
++		if (name != 'front1' || length(config.bss) > 4)
++			return false;
++		let bridges = { visit5: 'br-lnvisit', segai: 'br-lnsai', segiot: 'br-lnsiot' };
++		for (let i = 1; i < length(config.bss); i++) {
++			let dev = config.bss[i].ifname;
++			if (!bridges[dev])
++				return false;
++			let member = '/sys/class/net/' + bridges[dev] + '/brif/' + dev;
++			if (!access(member) ||
++			    (dev != 'visit5' && trim(readfile(member + '/isolated') || '') != '1'))
++				return false;
++			delete bridges[dev];
++		}
++	}
++
 +	let owner = trim(readfile('/var/run/ln6001-mlo/owner') || '');
 +	return !!(match(owner, /^[1-9][0-9]*$/) &&
 +			trim(readfile('/tmp/sysinfo/board_name') || '') == 'linksys,ln6001' &&
@@ -167,7 +201,7 @@ diff --git a/package/network/services/hostapd/files/hostapd.uc b/package/network
  
  function ex_handler(e)
  {
-@@ -1121,6 +1150,10 @@
+@@ -1121,6 +1168,10 @@
  {
  	let freq = radio.frequency;
  
@@ -178,7 +212,7 @@ diff --git a/package/network/services/hostapd/files/hostapd.uc b/package/network
  	/* 5 GHz DFS sub-bands; 2.4 GHz and 6 GHz have no radar channels */
  	return freq && ((freq >= 5250 && freq <= 5330) ||
  	                (freq >= 5490 && freq <= 5730));
-@@ -1377,6 +1410,14 @@
+@@ -1377,6 +1428,14 @@
  	let phy = phydev.name;
  
  	if (!old_config)
@@ -193,7 +227,7 @@ diff --git a/package/network/services/hostapd/files/hostapd.uc b/package/network
  		return false;
  
  	let prev_macaddr_bss = bss_list_prev_macaddr(config.bss, old_config.bss);
-@@ -1878,6 +1919,21 @@
+@@ -1878,6 +1937,21 @@
  // where hostapd keeps the link.
  function iface_link_reload_start(name, phydev, config, old_config)
  {
@@ -215,7 +249,7 @@ diff --git a/package/network/services/hostapd/files/hostapd.uc b/package/network
  	let reload = { phydev, config, old_config, links: {} };
  	let wait_ms = 0;
  
-@@ -2631,6 +2687,9 @@
+@@ -2631,6 +2705,9 @@
  
  			let iface = hostapd.interfaces[phy];
  			if (!iface)

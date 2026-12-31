@@ -53,6 +53,11 @@ def check_suricata_inputs(db, packages):
     print("Verified all four installed Suricata package identities against the pinned APKs.")
 
 
+def check_views(root):
+    for path in (root / "www/luci-static/resources/view").rglob("*.js"):
+        need(path.stat().st_mode & 0o004, f"LuCI view is not publicly readable: {path.relative_to(root)}")
+
+
 def main():
     config = (base / ".config").read_text().splitlines()
     full = "CONFIG_LN6001_SURICATA_APKS=y" in config
@@ -76,6 +81,7 @@ def main():
         sqm-scripts luci-app-sqm luci-i18n-sqm-ja kmod-sched-cake kmod-ifb tc-tiny
         luci-app-upnp miniupnpd-nftables simple-captive-portal
         luci-app-ln6001-segments luci-i18n-ln6001-segments-ja
+        luci-app-ln6001-tools luci-i18n-ln6001-tools-ja
         wireguard-tools kmod-wireguard luci-proto-wireguard openvpn-openssl
         luci-proto-openvpn strongswan-swanctl strongswan-mod-openssl
         luci-app-strongswan-swanctl tailscale luci-app-tailscale-community zerotier
@@ -104,6 +110,22 @@ def main():
     need((root / "etc/init.d/mwan3").is_file() and
          not list((root / "etc/rc.d").glob("S*mwan3")),
          "mwan3 must be installed and disabled by default")
+    segments = base / "package/luci-app-ln6001-segments/root"
+    for source in segments.rglob("*"):
+        if not source.is_file():
+            continue
+        rel = source.relative_to(segments)
+        dest = root / rel
+        need(dest.is_file() and not dest.is_symlink() and source.read_bytes() == dest.read_bytes(),
+             f"Stale segment file {rel}")
+    trust = (root / "etc/config/ln6001_trust").read_text().split()
+    need(trust == ["config", "settings", "'main'", "option", "enabled", "'0'",
+                   "option", "discovery", "'0'"], "Trusted Devices must start empty and off")
+    for service in ("etc/init.d/ln6001-trust", "usr/libexec/ln6001-trust"):
+        need((root / service).stat().st_mode & 0o111, f"Not executable {service}")
+    need((root / "etc/rc.d/S91ln6001-trust").is_symlink(), "Missing Trusted Devices startup hook")
+    need((root / "www/luci-static/resources/view/network/ln6001-trust.js").is_file(),
+         "Missing Trusted Devices view")
     sqm = (root / "etc/config/sqm").read_text()
     for option, expected in (("enabled", "0"), ("interface", "eth1"), ("qdisc", "cake"),
                              ("script", "piece_of_cake.qos")):
@@ -114,6 +136,11 @@ def main():
          (root / "www/luci-static/resources/view/network/sqm.js").is_file() and
          list((root / "etc/rc.d").glob("S*sqm")),
          "SQM must expose CAKE in LuCI without enabling a queue")
+    need((root / "usr/libexec/rpcd/ln6001.community").stat().st_mode & 0o111 and
+         (root / "www/luci-static/resources/view/network/ln6001-sqm.js").is_file() and
+         (root / "www/luci-static/resources/view/system/ln6001-community.js").is_file(),
+         "Community release checker and IPoE presets must be available in LuCI")
+    check_views(root)
     adblock = (root / "etc/config/adblock").read_text()
     for option, expected in (("adb_enabled", "0"), ("adb_feed", "hagezi"),
                              ("adb_hag_feed", "wildcard/tif.mini-onlydomains.txt")):
@@ -166,8 +193,9 @@ def main():
     need((root / "usr/bin/setsid").is_file(), "DHCP retry needs setsid")
     for source, rel in managed:
         dest = root / rel
+        mode = 0o644 if rel.parts[0] == "www" else source.stat().st_mode & 0o777
         need(dest.is_file() and not dest.is_symlink() and source.read_bytes() == dest.read_bytes()
-             and source.stat().st_mode == dest.stat().st_mode, f"Stale runtime file {rel}")
+             and dest.stat().st_mode & 0o777 == mode, f"Stale runtime file {rel}")
     for name in ("auto-ipoe", "ln6001-stock-board-data"):
         need((base / ".local/apks" / f"{name}-{versions[name]}.apk").is_file(),
              f"Unexpected version for {name}")

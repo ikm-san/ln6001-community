@@ -20,6 +20,8 @@ if [ "$#" = 0 ]; then
         command -v wg >/dev/null
         test -d /sys/module/wireguard
     fi
+    parent_net=$(readlink /proc/self/ns/net)
+    export parent_net
     timeout 100 unshare -Urnmpf --mount-proc sh "$self" isolated
     exit
 fi
@@ -27,7 +29,20 @@ fi
 if [ "$1" = isolated ]; then
     [ "$$" = 1 ] || exit 2
     mount -t sysfs sysfs /sys
-    [ "$(ls /sys/class/net)" = lo ] || exit 2
+    [ "$(readlink /proc/self/ns/net)" != "$parent_net" ] || exit 2
+    [ -d /sys/class/net/lo ] || exit 2
+    # Loading ip6_tunnel creates a fallback device in each new namespace.
+    for dev in /sys/class/net/*; do
+        case "${dev##*/}" in
+            lo) ;;
+            ip6tnl0)
+                [ "$(cat "$dev/type")" = 769 ] &&
+                    [ "$(cat "$dev/operstate")" = down ] &&
+                    [ -z "$(ip -o addr show dev ip6tnl0)" ] || exit 2
+                ;;
+            *) exit 2 ;;
+        esac
+    done
     mount -t tmpfs none /run
     sh "$self" controller
     exit
@@ -189,6 +204,31 @@ done
 links=live
 mac=$(cat saved/mld)
 set_path
+# A lower MAC on a replacement tunnel must not change the client's gateway.
+ip link add br-ln_iot type bridge
+ip link add local-iot address fe:fe:fe:fe:fe:fe type veth peer name client-iot
+ip link set client-iot up
+ip link set local-iot master br-ln_iot up
+ip link set br-ln_iot up
+for policy in inherited explicit; do
+    if [ "$policy" = explicit ]; then
+        ip link set br-ln_iot address 02:30:01:02:03:04
+    fi
+    before=$(cat /sys/class/net/br-ln_iot/address)
+    for pass in 1 2; do
+        visitor_path br-ln_iot lniot1 1751
+        ip link set lniot1 address "02:00:00:00:00:0$pass"
+        [ "$(cat /sys/class/net/br-ln_iot/address)" = "$before" ] ||
+            { echo "Gateway MAC changed on $policy bridge" >&2; exit 1; }
+        [ "$(cat /sys/class/net/lniot1/brport/isolated)" = 1 ]
+        overlay_close lniot1
+        [ ! -e /sys/class/net/lniot1 ]
+        [ "$(cat /sys/class/net/br-ln_iot/address)" = "$before" ]
+    done
+done
+ip link del local-iot
+ip link del br-ln_iot
+echo 'PASS gateway MAC retained on tunnel creation, removal and replacement'
 visitor_path br-ln_guest
 visitor_test() {
     ip netns exec guest ping -q -W 2 -c 1 -s 1472 -M do 192.168.72.1 >/dev/null

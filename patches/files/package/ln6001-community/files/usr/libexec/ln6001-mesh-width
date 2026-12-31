@@ -1,0 +1,216 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Sourced by ln6001-mesh. Only the user's choice survives a power cycle.
+# The saved radio widths are ceilings. Changing a ceiling is never required.
+width_setting() {
+    [ "$(cat "$saved/active" 2>/dev/null)" = controller ] && running &&
+        [ ! -e request ] && [ ! -e add ] && [ ! -e updating ] &&
+        [ ! -e stopping ] && clean_uci && regional || return 1
+    case "$1" in
+        width-auto) touch "$saved/width-auto";;
+        width-fixed) rm -f "$saved/width-auto";;
+        *) return 1;;
+    esac
+}
+
+# Count only the registered four-address stations. ath12k reports one
+# average signal per MLD. Never use zero or invent per-band RSSI values.
+width_sample() {
+    local path dev dump survey expected
+    expected=$(cat "$saved/mld") || return 1
+    for path in node2 node3; do
+        [ -f "$saved/$path/mld" ] || continue
+        expected="$expected $(cat "$saved/$path/mld")"
+    done
+    survey=$(iw dev front1 survey dump 2>/dev/null) || return 1
+    {
+        for path in /sys/class/net/mlap10.sta*; do
+            dev=${path##*/}
+            [ -d "/sys/class/net/br-mesh/brif/$dev" ] || continue
+            dump=$(iw dev "$dev" station dump 2>/dev/null) || exit 1
+            printf '%s\n' "$dump"
+        done
+        printf '%s\n' "$survey"
+    } | awk -v expected="$expected" '
+        BEGIN {
+            n=split(expected,peers," ")
+            for (i=1; i<=n; i++) want[peers[i]]=1
+        }
+        $1=="Station" {peer=$2; if (!want[peer] || seen[peer]++) bad=1; count++}
+        $1=="authorized:" && $2=="yes" {ok[peer]=1}
+        $1=="signal" && $2=="avg:" && $3~/^-[1-9][0-9]*$/ && $3>=-120 {sig[peer]=$3}
+        $2=="bytes:" && $3~/^[0-9]+$/ {
+            if ($1=="rx") rx[peer]=$3
+            if ($1=="tx") tx[peer]=$3
+        }
+        $1=="frequency:" {f=/\[in use\]/ ? $2 : 0}
+        $1=="channel" && $3=="time:" && $4~/^[0-9]+$/ && $5=="ms" && (f==5180 || f==6135) {
+            if (index(" active busy receive transmit "," " $2 " ") && used[f,$2]++) bad=1
+            time[f,$2]=$4
+        }
+        END {
+            if (bad || count!=n || n<1 || n>3) exit 1
+            for (p in want) {
+                if (!ok[p] || !sig[p] || !(p in tx) || !(p in rx)) exit 1
+                if (sig[p]+0<weak) weak=sig[p]+0
+                bytes+=tx[p]+rx[p]
+            }
+            out=sprintf("%d %.0f",weak,bytes)
+            split("active busy receive transmit",fields," ")
+            split("5180 6135",bands," ")
+            for (j=1; j<=2; j++) for (i=1; i<=4; i++) {
+                f=bands[j]
+                if (!used[f,fields[i]]) exit 1
+                out=out " " time[f,fields[i]]
+            }
+            print out
+        }'
+}
+
+# Compare successive survey counters. Exclude our own RX/TX airtime from
+# the busy estimate. A counter reset or a long reporting gap starts over.
+width_delta() {
+    awk -v old="$1" -v new="$2" -v elapsed="$3" 'BEGIN {
+        if (elapsed<30 || elapsed>60 || split(old,a," ")!=10 || split(new,b," ")!=10) exit 1
+        for (i=2; i<=10; i++) if ((d[i]=b[i]-a[i])<0) exit 1
+        for (i=3; i<=7; i+=4) {
+            if (d[i]<5000 || d[i]>elapsed*1500 || d[i+1]>d[i] ||
+                d[i+2]>d[i] || d[i+3]>d[i]) exit 1
+            other=d[i+1]-d[i+2]-d[i+3]
+            load[i]=other<=0 ? 0 : int(100*other/d[i])
+        }
+        print b[1],load[3],load[7],(d[2] <= elapsed*8192 ? 1 : 0)
+    }'
+}
+
+width_ready() {
+    [ "$state" = connected ] && [ "$transport" = wireless ] && [ "$sync" = applied ] &&
+        [ "$links" = '"5 GHz","6 GHz"' ] && [ "${width_group:-1}" = 1 ] &&
+        [ ! -e request ] && [ ! -e add ] && [ ! -e updating ] &&
+        [ ! -e stopping ] && [ ! -e force80 ] && clean_uci && fronts_up
+}
+
+width_idle() {
+    local dev devices stations
+    devices=$(iw dev) || return 1
+    for dev in $(echo "$devices" | awk '$1=="Interface" {d=$2} $1=="type" && $2=="AP" && d!="mlap10" {print d}'); do
+        stations=$(iw dev "$dev" station dump 2>/dev/null) || return 1
+        [ -z "$stations" ] || return 1
+    done
+}
+
+width_vote() {
+    # Require 3 minutes of poor conditions and 10 minutes of good ones.
+    local band="$1" signal="$2" busy="$3" count="$4" weak=-72
+    [ "$band" = 5 ] || weak=-67
+    if [ -e "limit$band" ]; then
+        if [ "$signal" -ge $((weak+10)) ] && [ "$busy" -le 35 ]; then echo $((count+1)); return; fi
+    elif [ "$signal" -le "$weak" ] || [ "$busy" -ge 70 ]; then
+        echo $((count+1)); return
+    fi
+    echo 0
+}
+
+width_set() {
+    local band="$1" limit="$2" device
+    case "$band" in 5) device=radio1;; 6) device=radio2;; *) return 1;; esac
+    if [ "$limit" = 1 ]; then touch "limit$band"; else rm -f "limit$band"; fi || return 1
+    ubus call network.wireless reconf "{\"device\":\"$device\"}" >/dev/null
+}
+
+width_reset() {
+    width_last=
+    votes5=0
+    votes6=0
+    width_load=
+}
+
+width_poll() {
+    local now="$1" sample metric target band limit enough saved_mode
+    [ "$role" = controller ] && [ -f "$saved/active" ] || return 0
+    if [ -e "$saved/width-auto" ]; then width_mode=auto; else width_mode=fixed; fi
+    if [ -n "${width_pending:-}" ]; then
+        band=$width_pending
+        if width_ready && [ "$(iw dev "front$((band-4))" info | awk '$1=="channel"{print $6}')" = "$width_target" ]; then
+            width_pending=
+            width_next=0
+        elif [ "$now" -lt "$width_deadline" ] || ! clean_uci || [ -e add ] ||
+            hostapd_cli -i front1 status 2>/dev/null | grep -qx state=DFS; then
+            width_state=settling
+            return 0
+        else
+            # At most one rollback. Normal DFS and failure fallback still apply.
+            width_pending=
+            width_state=failed
+            width_block=$((now+900))
+            width_set "$band" "$width_previous" || :
+            logger -t ln6001-mesh "Restoring previous $band GHz width after failed transition"
+            return 0
+        fi
+    fi
+    if [ ! -e "$saved/width-auto" ] && [ ! -e limit5 ] && [ ! -e limit6 ]; then
+        width_reset
+        width_state=fixed
+        width_next=0
+        return 0
+    fi
+    [ "$now" -ge "${width_next:-0}" ] || return 0
+    if [ "$now" -lt "${width_block:-0}" ]; then return 0; fi
+    width_next=$((now+30))
+    if ! width_ready || ! sample=$(width_sample); then
+        width_reset
+        width_state=waiting
+        return 0
+    fi
+    width_state=monitoring
+    [ "$width_mode" = auto ] || width_state=waiting
+    if [ -z "${width_last:-}" ] || ! metric=$(width_delta "$width_last" "$sample" "$((now-width_time))"); then
+        width_reset
+        width_last=$sample
+        width_time=$now
+        return 0
+    fi
+    width_last=$sample
+    width_time=$now
+    set -- $metric
+    width_load="$2 $3"
+    votes5=$(width_vote 5 "$1" "$2" "$votes5")
+    votes6=$(width_vote 6 "$1" "$3" "$votes6")
+    for band in 5 6; do
+        if [ "$band" = 5 ]; then
+            target=160; limit=80; enough=$votes5
+        else
+            target=320; limit=160; enough=$votes6
+        fi
+        saved_mode=$(get "wireless.radio$((band-4)).htmode") || continue
+        if [ "$saved_mode" != "EHT$target" ]; then
+            if [ "$band" = 5 ]; then votes5=0; else votes6=0; fi
+            rm -f "limit$band"
+            continue
+        fi
+        if [ -e "limit$band" ]; then
+            [ ! -e "$saved/width-auto" ] || [ "$enough" -ge 20 ] || continue
+            width_previous=1
+        else
+            [ -e "$saved/width-auto" ] && [ "$enough" -ge 6 ] || continue
+            width_previous=0
+            target=$limit
+        fi
+        if [ "$4" != 1 ] || { [ -e "$saved/width-auto" ] && [ "$now" -lt "${width_after:-0}" ]; } ||
+            ! width_idle || ! regional || ! width_ready; then
+            width_state=waiting
+            return 0
+        fi
+        if [ "$band" = 5 ] && [ "$target" = 160 ]; then mesh_160 || continue; fi
+        if [ "$band" = 6 ] && [ "$target" = 320 ]; then [ "$mesh_mode" = EHT320 ] || continue; fi
+        width_reset
+        width_after=$((now+900))
+        width_deadline=$((now+265))
+        width_target=$target
+        width_pending=$band
+        width_state=settling
+        logger -t ln6001-mesh "Requesting $target MHz on $band GHz"
+        if ! width_set "$band" "$((1-width_previous))"; then width_deadline=$now; fi
+        return 0
+    done
+}

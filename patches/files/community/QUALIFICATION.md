@@ -1,21 +1,46 @@
-# LN6001 OpenWrt Community Firmware 270101 qualification
+# LN6001 OpenWrt Community Firmware 270102 qualification
 
-Two LN6001-JP routers ran the release candidate with these mesh services.
-Both upgraded through LuCI, satellite first, preserved the settings and pairing,
-acknowledged the new slot and retained the previous installation on the other slot.
-Both showed simultaneous 160 MHz and 320 MHz links after restart. Auto-IPoE
-reconnected. A Wi-Fi client on the satellite completed three HTTPS requests
-over each IP family and three full-size IPv4 probes over the wireless backhaul.
+## Network segments and Trusted Devices
 
-Two controlled 160 → 80 → 160 MHz trials interrupted both IP families.
-The longest gaps were 10.5 and 10.15 seconds. Neither run lost packets in the
-last 40 seconds. This exercised a width change, not a simulated radar event.
+Testing used two LN6001-JP routers with a wireless MLO backhaul. Six test
+clients on the two routers represented the main, IoT and AI networks.
+The main router had a /56 delegation. Each active network had a separate
+/64 on the link. An allocation test also covered smaller delegations,
+including a single /64. Only the main LAN receives that /64.
 
-On the same two routers, AI, IoT and guest IPv4 clients reached the internet
-over HTTPS. ICMP probes to live clients on the main LAN and the other two
-restricted networks were blocked in all nine directions. Cross-node guest
-checks used one Wi-Fi client and a separate endpoint on the satellite bridge.
-Two wireless clients on the same AP were not tested.
+With the new service staged on both routers, 240 IPv4 and IPv6 connection
+checks covered access off, pairs on opposite nodes, pairs on the same node
+and removal of the pairs. The clients could reach the Internet. Only the
+selected main LAN clients could initiate connections to their paired IoT
+devices. Removing a pair stopped established TCP and UDP traffic. Changing
+the destination device at the same address blocked delivery to the replacement.
 
-The hardware results apply to the candidate before the final release label.
-The stock installation and return procedures carry forward from earlier releases.
+A separate Wi-Fi client joined AI and IoT on each router in turn. It
+reached the Internet over IPv4 and IPv6 in all four cases. The main LAN
+received none of the test connections from those networks.
+
+Eighteen Bonjour checks used generated service queries and responses.
+They included both IP families, discovery off, other clients, unrelated
+service types, incorrect hop limits and revocation. This does not establish
+compatibility with a particular phone, speaker or home hub. Some accessories
+require both devices to be on the same subnet.
+
+## Release checks
+
+1. On a paired system, back up settings and update the satellite first.
+   Verify its boot slot, saved settings and wireless links. Update the main
+   router and check automatic reconnection, the previous slot and IPv4 and
+   IPv6 Internet access through the satellite.
+2. Open **Network → Trusted Devices** on each node. Both options start off.
+   Make changes on the main router. Verify that a phone can reach only the
+   selected accessory, that unpaired devices cannot initiate local access
+   and that removing the last pair disables both options.
+3. With a /56 delegation and the main LAN set to request /56, create two
+   downstream /64 networks. Verify that all three on-link routes are /64
+   and do not overlap. Remove both downstream interfaces in one reload.
+   Confirm that the main LAN again receives /56 and keeps its /64 route.
+4. Check the access controls again after a firewall reload. Keep flow
+   offloading disabled when using a device pair.
+
+The stock installation and return procedures carry forward from earlier
+releases. A fixed channel width remains subject to country and DFS limits.

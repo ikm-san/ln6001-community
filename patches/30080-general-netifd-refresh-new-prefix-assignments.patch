@@ -1,0 +1,225 @@
+Subject: [PATCH] netifd: refresh delegated subnets and allow end-relative /64 hints
+
+New and deleted downstream interfaces bypass the normal change
+handler. Schedule a refresh for either case and skip interfaces
+awaiting removal so their subnets return to the active delegation.
+
+For optional downstream /64s, ip6hint_end counts from the end of each
+delegation. One selects its last subnet and two the one before it. A
+saved absolute hint can displace subnet zero after a prefix size change.
+Keep subnet zero available for the main LAN and skip allocations that
+do not fit. An explicit ip6hint takes precedence.
+
+Keep refreshed assignments off-link. If the same local address
+is immediately reused with a different prefix length, remove its
+previous assignment before adding it again. Otherwise Linux can
+keep the old mask and install a route covering the other subnets.
+
+--- a/interface.c
++++ b/interface.c
+@@ -68,6 +68,7 @@
+ 	IFACE_ATTR_INTERFACE,
+ 	IFACE_ATTR_IP6ASSIGN,
+ 	IFACE_ATTR_IP6HINT,
++	IFACE_ATTR_IP6HINT_END,
+ 	IFACE_ATTR_IP4TABLE,
+ 	IFACE_ATTR_IP6TABLE,
+ 	IFACE_ATTR_IP6CLASS,
+@@ -100,6 +101,7 @@
+ 	[IFACE_ATTR_INTERFACE] = { .name = "interface", .type = BLOBMSG_TYPE_STRING },
+ 	[IFACE_ATTR_IP6ASSIGN] = { .name = "ip6assign", .type = BLOBMSG_TYPE_INT32 },
+ 	[IFACE_ATTR_IP6HINT] = { .name = "ip6hint", .type = BLOBMSG_TYPE_STRING },
++	[IFACE_ATTR_IP6HINT_END] = { .name = "ip6hint_end", .type = BLOBMSG_TYPE_INT32 },
+ 	[IFACE_ATTR_IP4TABLE] = { .name = "ip4table", .type = BLOBMSG_TYPE_STRING },
+ 	[IFACE_ATTR_IP6TABLE] = { .name = "ip6table", .type = BLOBMSG_TYPE_STRING },
+ 	[IFACE_ATTR_IP6CLASS] = { .name = "ip6class", .type = BLOBMSG_TYPE_ARRAY },
+@@ -627,6 +629,7 @@
+ interface_merge_assignment_data(struct interface *old, struct interface *new)
+ {
+ 	bool changed = (old->assignment_hint != new->assignment_hint ||
++			old->assignment_hint_end != new->assignment_hint_end ||
+ 			old->assignment_length != new->assignment_length ||
+ 			old->assignment_iface_id_selection != new->assignment_iface_id_selection ||
+ 			old->assignment_weight != new->assignment_weight ||
+@@ -664,6 +667,7 @@
+ 
+ 	if (changed) {
+ 		old->assignment_hint = new->assignment_hint;
++		old->assignment_hint_end = new->assignment_hint_end;
+ 		old->assignment_length = new->assignment_length;
+ 		old->assignment_iface_id_selection = new->assignment_iface_id_selection;
+ 		old->assignment_fixed_iface_id = new->assignment_fixed_iface_id;
+@@ -1048,9 +1052,15 @@
+ 	}
+ 
+ 	iface->assignment_hint = -1;
+-	if ((cur = tb[IFACE_ATTR_IP6HINT]) && iface->assignment_length)
++	if ((cur = tb[IFACE_ATTR_IP6HINT]) && iface->assignment_length) {
+ 		iface->assignment_hint = strtol(blobmsg_get_string(cur), NULL, 16) &
+ 				~((1ull << (64 - iface->assignment_length)) - 1);
++	} else if ((cur = tb[IFACE_ATTR_IP6HINT_END]) && iface->assignment_length == 64) {
++		uint32_t offset = blobmsg_get_u32(cur);
++
++		if (offset <= UINT16_MAX)
++			iface->assignment_hint_end = offset;
++	}
+ 
+ 	if ((cur = tb[IFACE_ATTR_IP6CLASS]))
+ 		interface_add_assignment_classes(iface, cur);
+@@ -1909,9 +1919,13 @@
+ 		interface_change_config(if_old, if_new);
+ 	} else if (node_old) {
+ 		D(INTERFACE, "Remove interface '%s'", if_old->name);
++		if (if_old->assignment_length)
++			interface_refresh_assignments(true);
+ 		set_config_state(if_old, IFC_REMOVE);
+ 	} else if (node_new) {
+ 		D(INTERFACE, "Create interface '%s'", if_new->name);
++		if (config_init && if_new->assignment_length)
++			interface_refresh_assignments(true);
+ 		interface_event(if_new, IFEV_CREATE);
+ 		proto_init_interface(if_new, if_new->config);
+ 		interface_claim_device(if_new);
+--- a/interface.h
++++ b/interface.h
+@@ -171,6 +171,7 @@
+ 	enum interface_id_selection_type assignment_iface_id_selection;
+ 	struct in6_addr assignment_fixed_iface_id;
+ 	uint8_t assignment_length;
++	uint16_t assignment_hint_end;
+ 	int32_t assignment_hint;
+ 	struct list_head assignment_classes;
+ 	int assignment_weight;
+--- a/interface-ip.c
++++ b/interface-ip.c
+@@ -1239,6 +1239,25 @@
+ 		clear_if_addr(&route.addr, route.mask);
+ 		interface_set_route_info(iface, &route);
+ 
++		/* Linux retains the old prefix length on RTM_NEWADDR replace.
++		 * Remove only a resized assignment reusing the same local
++		 * address. Keep normal deprecation for withdrawn prefixes. */
++		struct device_prefix_assignment *next;
++		list_for_each_entry(next, &prefix->assignments, head) {
++			if (next == assignment || next->assigned != assignment->assigned ||
++			    strcmp(next->name, assignment->name))
++				continue;
++
++			struct in6_addr target = assignment->addr;
++			addr.flags |= DEVADDR_OFFLINK;
++			if (next->length != assignment->length &&
++			    iface->assignment_iface_id_selection != IFID_RANDOM &&
++			    generate_ifaceid(iface, &target) &&
++			    IN6_ARE_ADDR_EQUAL(&target, &assignment->addr))
++				addr.valid_until = 0;
++			break;
++		}
++
+ 		system_del_route(l3_downlink, &route);
+ 		if (addr.valid_until)
+ 			system_add_address(l3_downlink, &addr);
+@@ -1355,24 +1374,11 @@
+ 	return strcmp(a1->name, a2->name);
+ }
+ 
+-static void interface_update_prefix_assignments(struct device_prefix *prefix, bool setup)
++static void interface_allocate_prefix_assignments(struct device_prefix *prefix)
+ {
+ 	struct device_prefix_assignment *c;
+ 	struct interface *iface;
+ 
+-	/* Delete all assignments */
+-	while (!list_empty(&prefix->assignments)) {
+-		c = list_first_entry(&prefix->assignments,
+-				struct device_prefix_assignment, head);
+-		if ((iface = vlist_find(&interfaces, c->name, iface, node)))
+-			interface_set_prefix_address(c, prefix, iface, false);
+-		list_del(&c->head);
+-		free(c);
+-	}
+-
+-	if (!setup)
+-		return;
+-
+ 	/* End-of-assignment sentinel */
+ 	c = malloc(sizeof(*c) + 1);
+ 	if (!c)
+@@ -1411,7 +1417,9 @@
+ 	avl_init(&assign_later, prefix_assignment_cmp, false, NULL);
+ 
+ 	vlist_for_each_element(&interfaces, iface, node) {
+-		if (iface->assignment_length < 48 ||
++		/* Removed interfaces stay in the tree until teardown finishes. */
++		if (iface->config_state == IFC_REMOVE ||
++		    iface->assignment_length < 48 ||
+ 				iface->assignment_length > 64)
+ 			continue;
+ 
+@@ -1431,13 +1439,23 @@
+ 				continue;
+ 		}
+ 
++		int32_t hint = iface->assignment_hint;
++
++		/* Count /64s from the end of each live delegation. Never
++		 * claim subnet zero when a delegation is too small. */
++		if (iface->assignment_hint_end) {
++			hint = prefix_assignment_space(prefix->length) - iface->assignment_hint_end;
++			if (hint <= 0)
++				continue;
++		}
++
+ 		size_t namelen = strlen(iface->name) + 1;
+ 		c = malloc(sizeof(*c) + namelen);
+ 		if (!c)
+ 			continue;
+ 
+ 		c->length = iface->assignment_length;
+-		c->assigned = iface->assignment_hint;
++		c->assigned = hint;
+ 		c->weight = iface->assignment_weight;
+ 		c->addr = in6addr_any;
+ 		c->enabled = false;
+@@ -1486,15 +1504,38 @@
+ 		free(entry);
+ 	}
+ 
+-	list_for_each_entry(c, &prefix->assignments, head)
+-		if ((iface = vlist_find(&interfaces, c->name, iface, node)))
+-			interface_set_prefix_address(c, prefix, iface, true);
+-
+ 	if (!assigned_any)
+ 		netifd_log_message(L_WARNING, "You have delegated IPv6-prefixes but haven't assigned them "
+ 				"to any interface. Did you forget to set option ip6assign on your lan-interfaces?");
+ }
+ 
++static void interface_update_prefix_assignments(struct device_prefix *prefix, bool setup)
++{
++	struct device_prefix_assignment *c;
++	struct interface *iface;
++
++	/* Plan before retiring the old assignments so a mask change
++	 * can be distinguished from a real prefix withdrawal. */
++	LIST_HEAD(old);
++	list_splice(&prefix->assignments, &old);
++	INIT_LIST_HEAD(&prefix->assignments);
++	if (setup)
++		interface_allocate_prefix_assignments(prefix);
++
++	while (!list_empty(&old)) {
++		c = list_first_entry(&old,
++				struct device_prefix_assignment, head);
++		if ((iface = vlist_find(&interfaces, c->name, iface, node)))
++			interface_set_prefix_address(c, prefix, iface, false);
++		list_del(&c->head);
++		free(c);
++	}
++
++	list_for_each_entry(c, &prefix->assignments, head)
++		if ((iface = vlist_find(&interfaces, c->name, iface, node)))
++			interface_set_prefix_address(c, prefix, iface, true);
++}
++
+ 
+ void interface_refresh_assignments(bool hint)
+ {

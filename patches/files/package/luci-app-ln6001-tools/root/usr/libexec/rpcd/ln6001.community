@@ -1,0 +1,137 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-2.0-only
+// A separate rpcd process keeps the bounded HTTPS lookup out of the daemon.
+import { popen, readfile } from 'fs';
+
+function field(path, limit) {
+    const value = readfile(path, limit + 1);
+    return type(value) == 'string' && length(value) <= limit ? trim(value) : '';
+}
+
+function dateTag(value) {
+    if (type(value) != 'string' || length(value) != 6 || !match(value, /^[0-9]{6}$/))
+        return false;
+    const year = int(substr(value, 0, 2), 10);
+    const month = int(substr(value, 2, 2), 10);
+    const day = int(substr(value, 4, 2), 10);
+    const days = [ 0, 31, year % 4 == 0 ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 ];
+    return year >= 26 && month >= 1 && month <= 12 && day >= 1 && day <= days[month];
+}
+
+function identity() {
+    const value = field('/etc/openwrt_version', 96);
+    // These published versions predate the current version format.
+    if (value == 'r0-ece869f-rc4-20261228')
+        return { model: 'LN6001', build: 'release', date: '261228' };
+    if (value == 'r0-30e256f-ble2-261230')
+        return { model: 'LN6001', build: 'release', date: '261230' };
+    if (value == 'r0-30e256f-sqm1-261231')
+        return { model: 'LN6001', build: 'release', date: '261231' };
+    const parts = match(value, /^r0-[0-9a-f]{7,12}(-[A-Za-z0-9._-]+)?-([0-9]{6})$/);
+    if (!parts || !dateTag(parts[2]))
+        return { model: 'LN6001', build: 'unknown' };
+    return { model: 'LN6001', build: parts[1] ? 'development' : 'release', date: parts[2] };
+}
+
+function run(command, limit) {
+    const pipe = popen(command);
+    if (!pipe)
+        return null;
+    const result = pipe.read(limit + 1);
+    const status = pipe.close();
+    return status === 0 && type(result) == 'string' && length(result) <= limit ? result : null;
+}
+
+function decode(value) {
+    try {
+        const data = json(value);
+        if (type(data) == 'object')
+            return data;
+    }
+    catch (e) {}
+    return {};
+}
+
+function checkRelease() {
+    // Fixed command and endpoint. Ignore curl configuration and never follow redirects.
+    const response = run("/usr/bin/curl -q --silent --proto '=https' --max-redirs 0 " +
+        "--connect-timeout 3 --max-time 7 --max-filesize 131072 --write-out '%{http_code}' " +
+        "--user-agent LN6001-Community --header 'Accept: application/vnd.github+json' " +
+        "https://api.github.com/repos/ikm-san/ln6001-community/releases/latest", 131075);
+    if (!response || length(response) < 3)
+        return { error: 'unavailable' };
+    const code = substr(response, length(response) - 3);
+    if (code != '200')
+        return { error: code == '403' || code == '429' ? 'limited' : 'unavailable' };
+    const data = decode(substr(response, 0, length(response) - 3));
+    const tag = data.tag_name;
+    if (data.draft !== false || data.prerelease !== false || !dateTag(tag) ||
+        data.name !== 'LN6001 OpenWrt Community Firmware ' + tag ||
+        data.html_url !== 'https://github.com/ikm-san/ln6001-community/releases/tag/' + tag)
+        return { error: 'invalid' };
+    return { latest: tag };
+}
+
+function choice(value, allowed) {
+    return type(value) == 'string' && index(allowed, value) >= 0 ? value : 'unknown';
+}
+
+function probe(role, uptime) {
+    if (uptime < 0 || role == 'unknown')
+        return 'unknown';
+    const satellite = role == 'satellite';
+    const path = satellite ? '/var/run/ln6001-mesh/uplink' : '/var/run/ln6001-internet';
+    const sample = match(field(path, 48), /^([0-9]{1,10}) ([0-3])$/);
+    if (!sample)
+        return 'unknown';
+    const age = uptime - int(sample[1], 10);
+    if (age < 0 || age >= (satellite ? 60 : 180))
+        return 'unknown';
+    return [ 'neither', 'ipv4', 'ipv6', 'dual' ][int(sample[2], 10)];
+}
+
+function bridge(name) {
+    const state = field('/sys/class/net/' + name + '/operstate', 24);
+    return choice(state, [ 'up', 'down', 'dormant', 'lowerlayerdown' ]);
+}
+
+function report() {
+    // Only emit fixed labels, validated version dates and coarse ranges.
+    const result = identity();
+    const uptime = match(field('/proc/uptime', 80), /^([0-9]{1,10})\.[0-9]+ /);
+    const seconds = uptime ? int(uptime[1], 10) : -1;
+    result.uptime = seconds < 0 ? 'unknown' : seconds < 3600 ? 'under 1h' :
+        seconds < 86400 ? '1h to 1d' : seconds < 604800 ? '1d to 7d' : '7d or more';
+    const available = match(field('/proc/meminfo', 8192), /\nMemAvailable: +([0-9]{1,10}) kB\n/);
+    const kib = available ? int(available[1], 10) : -1;
+    result.available_memory = kib < 0 ? 'unknown' : kib < 65536 ? 'under 64 MiB' :
+        kib < 262144 ? '64 to 256 MiB' : '256 MiB or more';
+
+    const mesh = decode(run('/usr/libexec/rpcd/ln6001.mesh call status', 16384));
+    result.mesh_role = choice(mesh.role, [ 'off', 'controller', 'satellite' ]);
+    result.mesh_state = choice(mesh.state,
+        [ 'idle', 'pairing', 'error', 'connected', 'degraded', 'offline', 'waiting' ]);
+    result.backhaul = choice(mesh.transport, [ 'none', 'ethernet', 'wireless' ]);
+    result.wifi_sync = choice(mesh.sync, [ 'idle', 'pending', 'applied', 'error' ]);
+    result.internet_probe = probe(result.mesh_role, seconds);
+    const satellite = result.mesh_role == 'satellite';
+    result.ai_bridge = bridge(satellite ? 'br-lnsai' : 'br-ln_ai');
+    result.iot_bridge = bridge(satellite ? 'br-lnsiot' : 'br-ln_iot');
+    return result;
+}
+
+function dispatch() {
+    if (ARGV[0] == 'list')
+        return { info: {}, check: {}, report: {} };
+    if (ARGV[0] != 'call' || field('/tmp/sysinfo/board_name', 80) !== 'linksys,ln6001')
+        return { error: 'unsupported' };
+    if (ARGV[1] == 'info')
+        return identity();
+    if (ARGV[1] == 'report')
+        return report();
+    if (ARGV[1] == 'check')
+        return checkRelease();
+    return { error: 'unsupported' };
+}
+
+printf('%J\n', dispatch());

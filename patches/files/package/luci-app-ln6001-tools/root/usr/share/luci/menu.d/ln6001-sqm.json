@@ -1,0 +1,13 @@
+{
+	"admin/network/ln6001-sqm": {
+		"title": "IPoE SQM presets",
+		"order": 58,
+		"action": {
+			"type": "view",
+			"path": "network/ln6001-sqm"
+		},
+		"depends": {
+			"acl": [ "luci-app-ln6001-sqm" ]
+		}
+	}
+}

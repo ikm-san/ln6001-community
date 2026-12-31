@@ -200,7 +200,8 @@ member_path() {
     fi
     [ -e "$saved/$node/mld" ] || return 0
     set_path || return 1
-    if command -v visitor_publish >/dev/null; then visitor_publish "$node" "$member_sync" || visitor_close || :; fi
+    if command -v visitor_publish >/dev/null; then visitor_publish "$node" "$member_sync" || guest_close || :; fi
+    if command -v zones_publish >/dev/null; then zones_publish "$node" "$member_sync" || zones_close || :; fi
     member_links=$links
     member_peers=$peers
     [ -n "$member_peers" ] || member_peers="{\"address\":\"$mac\",\"signal\":null}"
@@ -210,8 +211,12 @@ group_poll() {
     members=
     [ "$role" = controller ] && [ -f "$saved/active" ] || return 0
     poll_add
+    width_group=1
     for n in 2 3; do
-        [ -s "node$n/mld" ] || continue
+        if [ ! -s "node$n/mld" ]; then
+            [ ! -f "$saved/node$n/mld" ] || width_group=0
+            continue
+        fi
         member_links=
         member_peers=
         member_sync=pending
@@ -220,6 +225,7 @@ group_poll() {
             member_sync=error
         fi
         [ -f "$saved/node$n/mld" ] || continue
+        [ "$member_sync" = applied ] && [ "$member_links" = '"5 GHz","6 GHz"' ] || width_group=0
         members="$members,{\"slot\":$n,\"links\":[$member_links],\"peers\":[$member_peers],\"sync\":\"$member_sync\"}"
     done
 }

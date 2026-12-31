@@ -68,7 +68,12 @@ async function test() {
 			if (interrupt && pkg === 'dhcp') interrupt(current);
 			return id;
 		},
+		async callDelete(pkg, id, keys) {
+			assert.deepEqual(keys, ['ports']);
+			for (const k of keys) delete current.config[pkg][id][k];
+		},
 		async callSet(pkg, id, opts) {
+			if (id == fail) throw new Error('simulated set failure');
 			log.push(['set', pkg, id, Object.keys(opts)]);
 			assert(current.config[pkg][id]);
 			Object.assign(current.config[pkg][id], structuredClone(opts));
@@ -121,8 +126,20 @@ async function test() {
 	sae = false; assert.throws(() => plan(idle,requests)); sae=true;
 	permission = false; assert.equal(await api.mod.handleSave(), false); permission = true;
 	assert.deepEqual(current,idle);
+	// Save a position, never the current ISP prefix length or an absolute ID.
+	// This must work before WAN is available and across delegated size changes.
+	for (const mask of [null,48,56,60,62,63,64]) {
+		const state = fixture();
+		if (mask) state.interfaces.push({interface:'wan6','ipv6-prefix':[{address:'2001:db8::',mask}]});
+		const rows = plan(state,requests);
+		for (const [id,offset] of [['ln_ai','1'],['ln_iot','2']]) {
+			const opts = rows.find(r => r[0] == 'network' && r[1] == id)[3];
+			assert.equal(opts.ip6hint_end, offset);
+			assert(!Object.hasOwn(opts,'ip6hint'));
+		}
+	}
 	const next = await stage(idle.config,plan(idle,requests));
-	assert.equal(log.length,34); assert(log.slice(-4).every(row => row[1] === 'wireless'));
+	assert.equal(log.length,38); assert(log.slice(-4).every(row => row[1] === 'wireless'));
 	for (const pkg of Object.keys(idle.config))
 		for (const id of Object.keys(idle.config[pkg]))
 			assert.deepEqual(next.config[pkg][id],idle.config[pkg][id]);
@@ -144,7 +161,7 @@ async function test() {
 		assert(reserved(legacy.config,p));
 		assert.equal(firewall[id].input,'REJECT'); assert.equal(firewall[id].forward,'REJECT');
 		assert.deepEqual(firewall[id].network,[id]); assert.equal(firewall[id+'_wan'].dest,'wan');
-		assert.equal(firewall[id+'_wan'].src,id); assert.equal(firewall[id+'_wan'].family,'ipv4');
+		assert.equal(firewall[id+'_wan'].src,id); assert.equal(firewall[id+'_wan'].family,['ln_iot','ln_ai'].includes(id) ? 'any' : 'ipv4');
 		assert.equal(firewall[id+'_dns'].dest_port,'53'); assert.equal(firewall[id+'_dhcp'].dest_port,'67');
 	}
 	const privateZones = ['ln_ai', 'ln_iot'];
@@ -153,10 +170,108 @@ async function test() {
 		const routes = Object.values(next.config.firewall).filter(r => r['.type'] === 'forwarding' && r.src === id);
 		assert.deepEqual(routes.map(r => r.dest), ['wan']);
 		assert.equal(next.config.network[id].device, 'br-' + id);
-		assert.equal(next.config.dhcp[id].ra, 'disabled');
-		assert.equal(next.config.dhcp[id].dhcpv6, 'disabled');
+		assert.equal(next.config.dhcp[id].ra, 'server');
+		assert.equal(next.config.dhcp[id].ndp, 'disabled');
+		assert.equal(next.config.dhcp[id].ra_mininterval, '10');
+		assert.equal(next.config.dhcp[id].ra_maxinterval, '30');
+		assert.equal(next.config.network[id].ip6assign,'64');
+		assert.equal(next.config.wireless[id].bridge_isolate,'1');
+		assert(!next.config.firewall[id+'_nd'].icmp_type.includes('router-advertisement'));
+		assert.equal(next.config.dhcp[id].dhcpv6, 'server');
 	}
 	assert.deepEqual(plan(next,requests),[]);
+	const edited = structuredClone(next);
+	edited.config.network.ln_iot.ip6hint = '4';
+	assert.throws(() => plan(edited,requests), /managed elsewhere/);
+	// Upgrade only the exact older IPv4 profile. A modified rule must
+	// remain under the administrator's control.
+	current = structuredClone(next);
+	const c = current.config;
+	for (const id of privateZones) {
+		delete c.network[id].ip6assign;
+		delete c.network[id].ip6hint_end;
+		delete c.dhcp[id].ra_mininterval;
+		delete c.dhcp[id].ra_maxinterval;
+		delete c.network[id+'_br'].bridge_empty;
+		delete c.wireless[id].bridge_isolate;
+		delete c.firewall[id+'_nd'];
+		delete c.firewall[id+'_dns'].dest_ip;
+		delete c.firewall[id+'_dhcp6'];
+		c.firewall[id+'_wan'].family = c.firewall[id+'_dns'].family = 'ipv4';
+		c.dhcp[id].ra = c.dhcp[id].dhcpv6 = 'disabled';
+	}
+	assert.deepEqual(await stage(c,plan(current,requests)),next);
+	const wired = fixture();
+	const nw = wired.config.network;
+	nw.home = section('home','device',{'.anonymous':true,type:'bridge',name:'br-lan',ports:['lan1','lan2','lan3','lan4']});
+	const ports = {lan1:'ln_ai', lan3:'ln_iot'};
+	const move = { ...requests, ports };
+	for (const v of [{lan1:'wan',lan3:'ln_iot'}, {lan1:'ln_ai'}, {lan1:'ln_guest',lan3:'lan'}])
+		assert.throws(()=>plan(wired,{...requests,ports:v}));
+	for (const v of [{type:'bridge',ports:['lan1']},{name:'lan1.7'},{device:'lan3'},{'.type':'bridge-vlan'}]) {
+		const t=structuredClone(wired);
+		t.config.network.custom=section('custom','device',v);
+		assert.throws(()=>plan(t,move));
+	}
+	current = structuredClone(wired);
+	const assigned = await stage(wired.config,plan(wired,move));
+	assert.deepEqual(assigned.config.network.home.ports,['lan2','lan4']);
+	assert.deepEqual(assigned.config.network.ln_iot_br.ports,['lan3']);
+	assert.equal(assigned.config.network.lnseg_lan1.isolate,'1');
+	assert.deepEqual(plan(assigned,move),[]);
+	assert.throws(()=>plan(assigned,off));
+	// A single save can change the Wi-Fi settings and the Ethernet
+	// membership of an existing bridge. Check the old and new lists.
+	const releasePorts = { lan1: 'lan', lan3: 'lan' };
+	for (const edit of [
+		{ ...off, ports: releasePorts },
+		{ ...requests, ln_ai: { ...requests.ln_ai, ssid: 'AI-2' }, ports: releasePorts },
+		{ ...requests, ln_iot: { ...requests.ln_iot, ssid: 'IoT-2' }, ports: { lan1: 'ln_iot', lan3: 'ln_ai' } },
+		{ ...requests, ln_ai: { ...requests.ln_ai, key: 'Changed-2' }, ports: { lan1: 'ln_ai', lan3: 'ln_ai' } },
+		{ ...requests, ln_ai: { ...requests.ln_ai, key: 'Changed-2' }, ports }
+	]) {
+		current = structuredClone(assigned);
+		const result = await stage(assigned.config, plan(assigned, edit));
+		assert.deepEqual(plan(result, edit), []);
+		for (const [port, dest] of Object.entries(edit.ports)) {
+			const bridge = result.config.network[dest == 'lan' ? 'home' : dest + '_br'];
+			assert(bridge.ports.includes(port));
+			assert.equal(result.config.network['lnseg_' + port].isolate, dest == 'lan' ? '0' : '1');
+		}
+	}
+	current = structuredClone(assigned);
+	const swaps = {ports:{lan1:'ln_iot',lan3:'ln_ai'}};
+	const swapped = await stage(assigned.config,plan(assigned,swaps));
+	assert.deepEqual(swapped.config.network.ln_ai_br.ports,['lan3']);
+	const back = {ports:{lan1:'lan',lan3:'lan'}};
+	const restored = await stage(swapped.config,plan(swapped,back));
+	assert.deepEqual(restored.config.network.home.ports.sort(),nw.home.ports);
+	assert.equal(restored.config.network.lnseg_lan1.isolate,'0');
+	assert(!restored.config.network.ln_ai_br.ports);
+	current=structuredClone(restored);
+	fail='ln_iot_br';
+	await assert.rejects(stage(restored.config,plan(restored,move)));
+	assert(!current.config.network.home.ports.includes('lan3'));
+	assert(!current.config.network.ln_iot_br.ports);
+	fail=null;
+	const leaf=structuredClone(wired);
+	const n=leaf.config.network;
+	n.home.ports=['lan2'];
+	n.lnleaf=section('lnleaf','interface',{device:'br-leaf',proto:'none'});
+	n.lnleafbr=section('lnleafbr','device',{type:'bridge',name:'br-leaf',ln6001_ports:'1',ports:['lan1','lan3']});
+	assert.throws(()=>plan(leaf,move));
+	assert.throws(()=>plan(leaf,{ports}));
+	for (const id of ['lnsai','lnsiot']) {
+		n[id]=section(id,'interface',{device:'br-'+id,proto:'none'});
+		n[id+'br']=section(id+'br','device',{type:'bridge',name:'br-'+id,ipv6:'0',ln6001_segment:'1'});
+		leaf.config.wireless[id]=section(id,'wifi-iface',{disabled:'0'});
+	}
+	current=structuredClone(leaf);
+	const satellite=await stage(leaf.config,plan(leaf,{ports}));
+	assert(!satellite.config.network.lnleafbr.ports);
+	assert.deepEqual(satellite.config.network.home.ports,['lan2']);
+	assert.deepEqual(plan(satellite,{ports}),[]);
+	current=structuredClone(next);
 	const mode = s => ['ln_guest_wan','ln_guest_portal','ln_guest_consent'].map(k=>s.config.firewall[k].enabled).join('');
 	assert.equal(mode(next),'100');
 

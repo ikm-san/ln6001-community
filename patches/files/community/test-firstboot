@@ -8,7 +8,7 @@ test "$#" = 1 && test -f "$1/etc/uci-defaults/96-ln6001-factory" || exit 1
 root="$(realpath "$1")"
 bwrap --unshare-user --uid 0 --gid 0 --unshare-net --unshare-pid \
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
-    --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp --tmpfs /etc \
+    --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp --tmpfs /etc --tmpfs /sys \
     --ro-bind "$root" /rom --ro-bind "$root" /target --ro-bind "$root/lib" /arm/lib \
     --ro-bind "$root/usr/lib" /arm/usr/lib --ro-bind-data 3 /cases \
     /usr/bin/qemu-aarch64 -L /arm /target/bin/busybox ash /cases 3<<'CASES'
@@ -59,23 +59,73 @@ done
 echo 'Restore and saved settings skipped'
 ln6001_fresh_boot
 test -f /tmp/ln6001-fresh
-i=0
-for b in 6g 2g 5g;do
- cat >> /etc/config/wireless <<END
-config wifi-device 'radio$i'
- option band '$b'
- option country 'JP'
- option channel 'auto'
-config wifi-iface 'default_radio$i'
- option device 'radio$i'
- option mode 'ap'
- option network 'lan'
- option disabled '1'
- option ssid 'OpenWrt'
- option encryption 'none'
-END
- i=$((i+1))
+# Generate the UCI batch with the target's own tools and a synthetic board.
+# The general width field stops at 160 MHz even for a 320 MHz EHT radio.
+cat >/tmp/board <<'BOARD'
+{"wlan":{
+ "phy0":{"path":"test/0","info":{"bands":{"6G":{"eht":true,"max_width":160,"modes":["EHT80","EHT160","EHT320"],"default_channel":2}}}},
+ "phy1":{"path":"test/1","info":{"bands":{"2G":{"he":true,"max_width":40,"modes":["HE20","HE40"],"default_channel":1}}}},
+ "phy2":{"path":"test/2","info":{"bands":{"5G":{"eht":true,"max_width":160,"modes":["EHT80","EHT160"],"default_channel":36}}}}
+}}
+BOARD
+for i in 0 1 2; do
+ mkdir -p "/sys/class/ieee80211/phy$i"
+ echo "02:00:00:00:00:0$i" >"/sys/class/ieee80211/phy$i/macaddress"
 done
+detect(){
+ qemu-aarch64 -L /arm /target/usr/bin/ucode -L '/target/usr/share/ucode/*.uc' \
+   -L '/target/usr/lib/ucode/*.so' /target/lib/wifi/mac80211.uc >/tmp/commands
+}
+fresh(){
+ : >/etc/config/wireless
+ echo "$1" >/tmp/ln6001-radio/country
+ detect
+ uci batch </tmp/commands
+}
+widths(){
+ for i in 0 1 2; do
+  echo "$(uci get wireless.radio$i.band) $(uci get wireless.radio$i.htmode) $(uci get wireless.radio$i.channel)"
+ done
+}
+check_widths(){
+ values=$(widths)
+ if [ "$values" != "$1" ]; then
+  printf 'Expected radio defaults\n%s\nGot\n%s\n' "$1" "$values" >&2
+  return 1
+ fi
+}
+cp /tmp/board /etc/board.json
+fresh US
+check_widths "6g EHT80 auto
+2g HE20 1
+5g EHT80 36"
+sed 's/,"EHT320"//; /"5G"/s/,"EHT160"//' /tmp/board >/etc/board.json
+fresh JP
+check_widths "6g EHT160 auto
+2g HE20 auto
+5g EHT80 auto"
+cp /tmp/board /etc/board.json
+fresh JP
+expected="6g EHT320 auto
+2g HE20 auto
+5g EHT160 auto"
+check_widths "$expected"
+uci set wireless.radio2.htmode=EHT80
+uci set wireless.radio2.channel=44
+uci commit wireless
+detect
+test ! -s /tmp/commands
+# A late radio must not overwrite another radio's saved channel or width.
+uci delete wireless.default_radio0
+uci delete wireless.radio0
+uci commit wireless
+detect
+uci batch </tmp/commands
+check_widths "6g EHT320 auto
+2g HE20 auto
+5g EHT80 44"
+fresh JP
+echo 'PASS JP standalone defaults, narrower capabilities, non-JP and saved radios'
 cp /etc/config/wireless /tmp/orig
 printf 'default_ssid=Lab Test\r\0default_passphrase=Wifi_Test!2026\r\0admin1_passphrase=Local_Test!2026\r\0' > /tmp/ok
 for kind in missing duplicate invalid unverified saved delayed valid;do
@@ -99,6 +149,7 @@ for kind in missing duplicate invalid unverified saved delayed valid;do
  esac
  if [ "$kind" = valid ] || [ "$kind" = delayed ];then
   test -f /tmp/ln6001-ble-fresh
+  check_widths "$expected"
   test "$(grep -c "option disabled '0'" /etc/config/wireless)" = 3
   test "$(grep -c "option key 'Wifi_Test!2026'" /etc/config/wireless)" = 3
   test "$(grep -c "option ssid 'Lab Test'" /etc/config/wireless)" = 3

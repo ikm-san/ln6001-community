@@ -1,6 +1,6 @@
 {
 	"admin/network/ln6001-segments": {
-		"title": "Wi-Fi Segments",
+		"title": "Network segments",
 		"order": 16,
 		"action": {
 			"type": "view",
@@ -9,6 +9,17 @@
 		"depends": {
 			"acl": [ "luci-mod-network-config", "luci-base-network-status" ],
 			"uci": { "wireless": { "@wifi-device": true } }
+		}
+	},
+	"admin/network/ln6001-trust": {
+		"title": "Trusted Devices",
+		"order": 17,
+		"action": {
+			"type": "view",
+			"path": "network/ln6001-trust"
+		},
+		"depends": {
+			"acl": [ "luci-app-ln6001-trust" ]
 		}
 	}
 }

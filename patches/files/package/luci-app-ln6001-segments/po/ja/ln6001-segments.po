@@ -85,3 +85,102 @@ msgstr "設定が変更されました。ページを再読み込みしてから
 
 msgid "Saving stopped. Review and revert pending changes before retrying."
 msgstr "保存を中断しました。未適用の変更を確認して取り消してから、もう一度お試しください。"
+
+msgid "Network segments"
+msgstr "ネットワークの分離"
+
+msgid "Manage Wi-Fi networks on the mesh controller."
+msgstr "Wi-Fi の設定はメッシュの親機で変更してください。"
+
+msgid "AI and IoT devices can use the internet but cannot start connections to the main LAN. To allow a main LAN client to contact one IoT device, use Trusted Devices. IPv6 requires a separate delegated /64 for each network. Applying changes may interrupt Wi-Fi."
+msgstr "AI・IoT 機器はインターネットを利用できます。メイン LAN への接続は開始できません。メイン LAN から特定の IoT 機器に接続するには「信頼する端末」で設定します。IPv6 にはネットワークごとに /64 の割り当てが必要です。設定を適用すると Wi-Fi が一時的に切れることがあります。"
+
+msgid "Ethernet ports"
+msgstr "有線 LAN ポート"
+
+msgid "Port assignments apply to this router only. Keep LAN2 for management. Moving a port disconnects its devices until they renew their addresses."
+msgstr "ポートの割り当てはこの機器だけに適用されます。管理用には LAN2 を使用してください。割り当てを変更すると、接続機器がアドレスを再取得するまで通信が切れます。"
+
+msgid "Main LAN"
+msgstr "メイン LAN"
+
+msgid "Check the bridge and VLAN settings before assigning ports."
+msgstr "ポートを割り当てる前にブリッジと VLAN の設定を確認してください。"
+
+msgid "Enable the selected network first or reassign its ports."
+msgstr "選択したネットワークを有効にするか、ポートの割り当てを変更してください。"
+
+msgid "Trusted Devices"
+msgstr "信頼する端末"
+
+msgid "Manage trusted devices on the main router."
+msgstr "信頼する端末は親機で設定してください。"
+
+msgid "Enable IoT under Network segments before allowing access."
+msgstr "通信を許可するには、先に「ネットワークの分離」で IoT を有効にしてください。"
+
+msgid "Check the firewall settings and reload this page before allowing access."
+msgstr "通信を許可する前に、ファイアウォールの設定を確認してこのページを再読み込みしてください。"
+
+msgid "Turn off both software and hardware flow offloading in Firewall before allowing access."
+msgstr "通信を許可するには、「ファイアウォール」でソフトウェアとハードウェアのフローオフロードを両方とも無効にしてください。"
+
+msgid "Add a device pair before allowing access."
+msgstr "通信を許可するには、先に端末の組み合わせを追加してください。"
+
+msgid "Keep up to 16 device pairs."
+msgstr "登録できる組み合わせは 16 組までです。"
+
+msgid "Enter two valid unicast MAC addresses for pair %d."
+msgstr "%d 組目の両方の欄に、有効なユニキャスト MAC アドレスを入力してください。"
+
+msgid "Choose two different devices for pair %d."
+msgstr "%d 組目には異なる 2 台の端末を指定してください。"
+
+msgid "Pair %d is already listed. Change or remove it."
+msgstr "%d 組目はすでに登録されています。端末を変更するか、この組み合わせを削除してください。"
+
+msgid "Each main LAN client can start TCP and UDP connections to its paired IoT device. The IoT device can reply. AI devices stay isolated."
+msgstr "メイン LAN の端末から、指定した IoT 機器への TCP・UDP 通信を許可します。IoT 機器からは返信だけができます。AI 機器は引き続き分離されます。"
+
+msgid "Allow access"
+msgstr "通信を許可する"
+
+msgid "Connect both devices first so the router can learn their addresses. If a device is asleep, wake it and try again."
+msgstr "両方の端末をネットワークに接続すると、ルーターがアドレスを確認します。スリープ中の端末は起動してから、もう一度お試しください。"
+
+msgid "Smart Home Discovery"
+msgstr "スマートホーム機器の検出"
+
+msgid "Allow AirPlay and HomeKit service queries only for permitted pairs. Turning off access also turns off discovery."
+msgstr "登録した組み合わせに限り、AirPlay と HomeKit のサービスを検索できます。通信の許可を解除すると、機器の検出も無効になります。"
+
+msgid "Device pairs"
+msgstr "端末の組み合わせ"
+
+msgid "Select or enter the MAC addresses for up to 16 pairs. On iPhone, choose Fixed for Private Wi-Fi Address on this network."
+msgstr "MAC アドレスを選ぶか、直接入力します。最大 16 組まで登録できます。iPhone では、このネットワークの「プライベート Wi-Fi アドレス」を「固定」にします。"
+
+msgid "Add pair"
+msgstr "組み合わせを追加"
+
+msgid "Remove pair"
+msgstr "組み合わせを削除"
+
+msgid "Main LAN client MAC address"
+msgstr "メイン LAN 端末（MAC）"
+
+msgid "IoT device MAC address"
+msgstr "IoT 機器（MAC）"
+
+msgid "Enter a unicast MAC address with six groups of two hexadecimal digits separated by colons."
+msgstr "ユニキャスト MAC アドレスを 2 桁ずつコロンで区切って 6 組の 16 進数で入力してください。"
+
+msgid "Pair %d, %s"
+msgstr "%d 組目の%s"
+
+msgid "Remove pair %d"
+msgstr "%d 組目を削除"
+
+msgid "These settings are read-only."
+msgstr "この設定は読み取り専用です。"

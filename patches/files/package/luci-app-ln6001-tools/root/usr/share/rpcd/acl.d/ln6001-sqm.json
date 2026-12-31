@@ -1,0 +1,15 @@
+{
+	"luci-app-ln6001-sqm": {
+		"description": "Manage IPoE SQM presets",
+		"read": {
+			"uci": [ "sqm", "network", "firewall" ],
+			"ubus": {
+				"network.interface": [ "dump" ],
+				"rc": [ "list" ]
+			}
+		},
+		"write": {
+			"uci": [ "sqm" ]
+		}
+	}
+}

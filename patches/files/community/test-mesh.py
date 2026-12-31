@@ -367,6 +367,15 @@ test -d delta
         assert (root/"visitor.ok").read_bytes() != guest.read_bytes()
         guest.unlink()
         check(key, False, "visitor")
+        zones = root / "zones"
+        zones.write_bytes(b"radio1\nAI\nSample only\nradio0\nIoT\nExample only\n")
+        check(b"1"*48, False, "zones")
+        check(key, True, "zones", zones.read_bytes())
+        check(key, True, "zones-ok")
+        assert (root/"zones.ok").read_bytes() == zones.read_bytes()
+        assert not (root/"visitor").exists()
+        zones.unlink()
+        check(key, False, "zones")
         cache = root / "internet"
         stamp = int(time.clock_gettime(time.CLOCK_BOOTTIME))
         for mask in range(4):
@@ -387,6 +396,155 @@ test -d delta
     finally:
         srv.terminate()
         srv.wait()
+
+# A DFS wait on one radio must not take down a previously verified segment
+# on the other band. Never reuse an expired profile or write settings here.
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
+    body = (files / "usr/libexec/ln6001-mesh-guest").read_text()
+    body = body.replace("/proc/uptime", "uptime").replace("/sys/class/net/", "net/")
+    (root / "segments").write_text(body)
+    sp.run(["sh", "-eu"], cwd=root, check=True, input=r'''
+. ./segments
+slot=1
+transport=wireless
+role=controller
+clean_uci() { test ! -e pending; }
+overlay_close() { echo close "$1" >>result; }
+visitor_path() { echo open "$1" "$2" >>result; }
+zone_source() {
+    case "$1" in
+        ai) return 1;;
+        iot) sed -n '4,6p' current;;
+    esac
+}
+printf 'radio1\nAI\nSample only\nradio0\nIoT\nExample only\n' >zones.ok
+cp zones.ok current
+echo '100.01 0.00' >uptime
+echo 15 >zones.time
+zones_publish . error
+test "$(cat result)" = 'close lnai1
+open br-ln_iot lniot1'
+: >result
+sed 's/Example/Changed/' zones.ok >current
+zones_publish . error
+test "$(cat result)" = 'close lnai1
+close lniot1'
+: >result
+transport=none
+if zones_resume .; then exit 1; fi
+transport=wireless
+touch pending
+if zones_resume .; then exit 1; fi
+rm pending
+echo '136.01 0.00' >uptime
+if zones_resume .; then exit 1; fi
+test ! -s result
+echo '110.20 0.00' >uptime
+role=satellite
+sync=error
+tick=1
+mkdir -p net/br-lnsiot/bridge net/br-lnsiot/brif/segiot
+echo 1 >net/br-lnsiot/brif/segiot/isolated
+get() {
+    case "$1" in
+      wireless.lnsiot) echo wifi-iface;;
+      wireless.lnsiot.ifname) echo segiot;;
+      wireless.lnsiot.ssid) echo IoT;;
+      wireless.lnsiot.key) cat local-key;;
+      wireless.lnsiot.device) echo radio0;;
+      wireless.lnsiot.encryption) echo psk2+ccmp;;
+      wireless.lnsiot.mode) echo ap;;
+      wireless.lnsiot.network) echo lnsiot;;
+      wireless.lnsiot.ieee80211w|wireless.lnsiot.disabled|network.lnsiotbr.ipv6) echo 0;;
+      network.lnsiotbr.ln6001_segment|wireless.lnsiot.isolate|wireless.lnsiot.bridge_isolate) echo 1;;
+      network.lnsiot) echo interface;;
+      network.lnsiot.device|network.lnsiotbr.name) echo br-lnsiot;;
+      network.lnsiot.proto) echo none;;
+      *) return 1;;
+    esac
+}
+q() { touch wrote; return 1; }
+nft() { echo reject; }
+ip() { :; }
+hostapd_cli() { echo state=ENABLED; }
+echo 'Example only' >local-key
+zones_resume .
+test "$(cat result)" = 'close lnai1
+open br-lnsiot lniot1'
+: >result
+echo different >local-key
+zones_resume .
+test "$(cat result)" = 'close lnai1
+close lniot1'
+: >result
+echo 'Example only' >local-key
+echo 0 >net/br-lnsiot/brif/segiot/isolated
+zones_resume .
+test "$(cat result)" = 'close lnai1
+close lniot1'
+
+# The satellite can finish joining 6 GHz before the 5 GHz AP has
+# completed its own CAC. Revalidate only the previous snapshot.
+echo 1 >net/br-lnsiot/brif/segiot/isolated
+saved=state
+mkdir -p state
+touch state/active
+sync=error
+tick=5
+cp zones.ok original
+cp zones.ok zones
+transfer_profile() {
+    test "$1" = zones && test -s remote || return 1
+    cat remote
+}
+echo 15 >zones.time
+echo '110.01 0.00' >uptime
+: >result
+zones_poll
+test "$(cat zones.time)" = 15
+cp original remote
+zones_poll
+test "$(cat zones.time)" = 110
+echo '162.01 0.00' >uptime
+: >result
+zones_poll
+grep -qx 'open br-lnsiot lniot1' result
+: >result
+sed 's/Example/Changed/' original >remote
+zones_poll
+test ! -s zones.ok
+test ! -s zones.time
+test "$(cat result)" = 'close lnai1
+close lniot1'
+# Do not wait for the normal five-tick refresh after a path returns.
+cp original zones.ok
+cp original remote
+echo 150 >zones.time
+tick=6
+transport=none
+zones_poll
+: >result
+zones_apply() { echo refreshed >>result; }
+transport=wireless
+sync=applied
+zones_poll
+test "$(cat result)" = refreshed
+: >result
+zones_poll
+test ! -s result
+sync=error
+tick=10
+echo '300.01 0.00' >uptime
+zones_poll
+test "$(cat zones.time)" = 150
+test "$(cat result)" = 'close lnai1
+close lniot1'
+test ! -e wrote
+
+''', text=True)
+    print("PASS segment recovery, expiration, credential changes and port isolation")
+
 
 # Model driver port recreation and busy resources without changing host networking.
 with tempfile.TemporaryDirectory() as temp:
@@ -531,7 +689,7 @@ width=EHT160
 ready=0
 ok=0
 logger() { :; }
-station() { test "$1" = reattach; count=$((count+1)); }
+station() { test "$1" = retry-pair || exit 1; count=$((count+1)); }
 fronts_up() { test "$ready" = 1; }
 get() { echo "$width"; }
 transfer_profile() { test "$ok" = 1; }
@@ -567,6 +725,7 @@ ok=1; satellite_sync
 ok=0; three
 test "$count" = 2
 """
+    probe = probe.replace("/usr/libexec/ln6001-mlo", "station")
     sp.run(["sh", "-s"], input=probe, cwd=temp, text=True, check=True)
     print("PASS bounded satellite startup retry and exclusions")
 

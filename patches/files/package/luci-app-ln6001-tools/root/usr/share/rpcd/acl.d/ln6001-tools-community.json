@@ -1,0 +1,8 @@
+{
+    "ln6001-tools-community": {
+        "description": "Check LN6001 Community releases and preview filtered diagnostics",
+        "read": {
+            "ubus": { "ln6001.community": [ "info", "check", "report" ] }
+        }
+    }
+}
